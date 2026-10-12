@@ -17,7 +17,7 @@ from docx import Document
 from docx.shared import Inches, Pt, RGBColor
 from docx.enum.section import WD_SECTION
 from docx.enum.text import WD_ALIGN_PARAGRAPH
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
 
 # Text layers produced by PDF applications are much more accurate than OCR.
@@ -25,7 +25,11 @@ from PIL import Image, ImageEnhance, ImageOps
 # few accessibility labels should still be treated as a scan.
 MINIMUM_DIGITAL_TEXT_CHARACTERS = 40
 MINIMUM_DIGITAL_ALPHANUMERIC_CHARACTERS = 12
-OCR_TEXT_DETECTION_LIMIT = 1920
+OCR_TEXT_DETECTION_LIMIT = 4096
+TARGET_OCR_SCALE = 300 / 72
+MAX_OCR_LONG_SIDE = 4200
+MAX_OCR_PIXELS = 16_000_000
+MINIMUM_OCR_SCALE = 1.25
 
 
 def configure_gpu_dlls():
@@ -184,25 +188,84 @@ def normalized_text_lines(content):
     return normalized
 
 
-def add_text_block(document, content, label):
+def inferred_alignment(bbox, page_width, label="text"):
+    """Infer Word paragraph alignment from semantics and page geometry."""
+    if label in {"header", "footer", "page_number"}:
+        return WD_ALIGN_PARAGRAPH.CENTER
+    if not bbox or len(bbox) != 4 or not page_width:
+        return WD_ALIGN_PARAGRAPH.LEFT
+    left, _top, right, _bottom = (float(value) for value in bbox)
+    left_margin = max(0.0, left)
+    right_margin = max(0.0, page_width - right)
+    block_width = max(0.0, right - left)
+    centered_width_limit = 0.9 if "title" in label else 0.6
+    if (
+        block_width < page_width * centered_width_limit
+        and abs(left_margin - right_margin) <= page_width * 0.07
+    ):
+        return WD_ALIGN_PARAGRAPH.CENTER
+    if left_margin >= page_width * 0.55 and right_margin <= page_width * 0.12:
+        return WD_ALIGN_PARAGRAPH.RIGHT
+    if label in {"text", "paragraph"} and block_width >= page_width * 0.62:
+        return WD_ALIGN_PARAGRAPH.JUSTIFY
+    return WD_ALIGN_PARAGRAPH.LEFT
+
+
+def inferred_ocr_font_size(bbox, line_count, page_image, section, label):
+    """Estimate OCR text size from its visual line height on the source page."""
+    defaults = {"title": 20.0, "doc_title": 22.0, "section_title": 15.0}
+    if not bbox or not page_image or not section or page_image.height <= 0:
+        return defaults.get(label, 11.0)
+    height_pixels = max(1.0, float(bbox[3]) - float(bbox[1]))
+    points_per_pixel = (section.page_height.inches * 72) / page_image.height
+    # A layout box includes ascender/descender whitespace, hence the 0.78.
+    estimated = height_pixels / max(line_count, 1) * points_per_pixel * 0.78
+    if "title" in label:
+        return max(14.0, min(28.0, estimated))
+    return max(7.0, min(18.0, estimated))
+
+
+def add_text_block(
+    document,
+    content,
+    label,
+    bbox=None,
+    page_image=None,
+    section=None,
+    gap_after_pixels=None,
+):
     lines = normalized_text_lines(content)
     if not lines:
         return
     if "title" in label:
         level = 1 if label in {"title", "doc_title"} else 2
-        document.add_heading(" ".join(lines), level=level)
-        return
-    # Layout blocks normally represent paragraphs.  Keeping their internal
-    # line breaks avoids fragmenting a single paragraph into many Word ones.
-    paragraph = document.add_paragraph()
-    if label in {"header", "footer", "page_number"}:
+        paragraph = document.add_heading(" ".join(lines), level=level)
+    else:
+        # Layout blocks normally represent paragraphs. Keeping their internal
+        # line breaks avoids fragmenting a single paragraph into many Word ones.
+        paragraph = document.add_paragraph()
+        for line_index, line in enumerate(lines):
+            if line_index:
+                paragraph.add_run().add_break()
+            paragraph.add_run(line)
+
+    page_width = page_image.width if page_image else None
+    paragraph.alignment = inferred_alignment(bbox, page_width, label)
+    paragraph.paragraph_format.line_spacing = 1.0
+    if label in {"header", "footer", "page_number", "caption", "figure_caption"}:
         paragraph.style = "Caption"
-        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    paragraph.paragraph_format.space_after = Pt(5)
-    for line_index, line in enumerate(lines):
-        if line_index:
-            paragraph.add_run().add_break()
-        paragraph.add_run(line)
+    font_size = inferred_ocr_font_size(bbox, len(lines), page_image, section, label)
+    for run in paragraph.runs:
+        run.font.size = Pt(font_size)
+        run.bold = "title" in label or label in {"header"}
+        run.italic = label in {"caption", "figure_caption", "footer", "page_number"}
+
+    if gap_after_pixels is not None and page_image and section:
+        points_per_pixel = (section.page_height.inches * 72) / max(page_image.height, 1)
+        spacing = max(2.0, min(14.0, gap_after_pixels * points_per_pixel))
+    else:
+        spacing = 5.0
+    paragraph.paragraph_format.space_after = Pt(spacing)
 
 
 def page_has_usable_text_layer(page):
@@ -226,6 +289,41 @@ def pdf_color(value):
     return RGBColor((value >> 16) & 255, (value >> 8) & 255, value & 255)
 
 
+def add_digital_text_block(
+    document, block, page_width, usable_width, gap_after_points=None
+):
+    """Add one native PDF text block to Word with its span formatting."""
+    paragraph = document.add_paragraph()
+    left, _top, right, _bottom = block.get("bbox", (0, 0, page_width, 0))
+    paragraph.paragraph_format.left_indent = int(usable_width * max(0, left) / page_width)
+    paragraph.paragraph_format.right_indent = int(
+        usable_width * max(0, page_width - right) / page_width
+    )
+    paragraph.alignment = inferred_alignment(block.get("bbox"), page_width)
+    paragraph.paragraph_format.line_spacing = 1.0
+    paragraph.paragraph_format.space_after = Pt(
+        max(2.0, min(14.0, gap_after_points)) if gap_after_points is not None else 3.0
+    )
+
+    for line_index, line in enumerate(block.get("lines", [])):
+        if line_index:
+            paragraph.add_run().add_break()
+        for span in line.get("spans", []):
+            text = span.get("text", "")
+            if not text:
+                continue
+            run = paragraph.add_run(text)
+            flags = int(span.get("flags", 0))
+            run.bold = bool(flags & 16)
+            run.italic = bool(flags & 2)
+            run.font.superscript = bool(flags & 1)
+            run.font.size = Pt(max(1.0, float(span.get("size", 11))))
+            run.font.color.rgb = pdf_color(span.get("color", 0))
+            font_name = span.get("font")
+            if font_name:
+                run.font.name = str(font_name).split("+")[-1]
+
+
 def add_digital_page_text(document, page, section=None):
     """Copy editable PDF text while retaining span-level visual formatting."""
     section = section or document.sections[-1]
@@ -237,47 +335,113 @@ def add_digital_page_text(document, page, section=None):
         if block.get("type") == 0 and block.get("lines")
     ]
 
-    for block in order_positioned_items(blocks, lambda item: item.get("bbox"), page_width):
-        paragraph = document.add_paragraph()
-        left, _top, right, _bottom = block.get("bbox", (0, 0, page_width, 0))
-        paragraph.paragraph_format.left_indent = int(usable_width * max(0, left) / page_width)
-        paragraph.paragraph_format.right_indent = int(
-            usable_width * max(0, page_width - right) / page_width
-        )
-        paragraph.paragraph_format.space_after = Pt(3)
+    ordered = order_positioned_items(blocks, lambda item: item.get("bbox"), page_width)
+    for index, block in enumerate(ordered):
+        bbox = block.get("bbox", (0, 0, 0, 0))
+        next_bbox = ordered[index + 1].get("bbox") if index + 1 < len(ordered) else None
+        gap = max(0.0, float(next_bbox[1]) - float(bbox[3])) if next_bbox else None
+        add_digital_text_block(document, block, page_width, usable_width, gap)
 
-        for line_index, line in enumerate(block.get("lines", [])):
-            if line_index:
-                paragraph.add_run().add_break()
-            spans = line.get("spans", [])
-            for span in spans:
-                text = span.get("text", "")
-                if not text:
-                    continue
-                run = paragraph.add_run(text)
-                flags = int(span.get("flags", 0))
-                run.bold = bool(flags & 16)
-                run.italic = bool(flags & 2)
-                run.font.superscript = bool(flags & 1)
-                run.font.size = Pt(max(1.0, float(span.get("size", 11))))
-                run.font.color.rgb = pdf_color(span.get("color", 0))
-                font_name = span.get("font")
-                if font_name:
-                    run.font.name = str(font_name).split("+")[-1]
+
+def native_text_blocks(page):
+    return [
+        block
+        for block in page.get_text("dict").get("blocks", [])
+        if block.get("type") == 0 and block.get("lines")
+    ]
+
+
+def embedded_image_regions(page):
+    """Return meaningful raster-image regions in PDF coordinates."""
+    minimum_area = max(float(page.rect.width * page.rect.height) * 0.0025, 1.0)
+    regions = []
+    for block in page.get_text("dict").get("blocks", []):
+        if block.get("type") != 1 or not block.get("bbox"):
+            continue
+        region = fitz.Rect(block["bbox"]) & page.rect
+        if region.width >= 24 and region.height >= 24 and region.get_area() >= minimum_area:
+            regions.append(region)
+    return regions
+
+
+def text_in_region(text_blocks, region):
+    """Return native alphanumeric text whose block centre lies in *region*."""
+    parts = []
+    for block in text_blocks:
+        bbox = fitz.Rect(block.get("bbox", (0, 0, 0, 0)))
+        centre = fitz.Point((bbox.x0 + bbox.x1) / 2, (bbox.y0 + bbox.y1) / 2)
+        if region.contains(centre):
+            for line in block.get("lines", []):
+                parts.extend(span.get("text", "") for span in line.get("spans", []))
+    return "".join(parts)
+
+
+def hybrid_ocr_regions(page):
+    """Find image regions that need OCR on a page with native text.
+
+    Images already covered by a substantial text layer are skipped. This is
+    important for searchable scans, whose full-page image and invisible OCR
+    text would otherwise be emitted twice.
+    """
+    text_blocks = native_text_blocks(page)
+    regions = []
+    for region in embedded_image_regions(page):
+        alphanumeric = sum(character.isalnum() for character in text_in_region(text_blocks, region))
+        if alphanumeric < MINIMUM_DIGITAL_ALPHANUMERIC_CHARACTERS:
+            regions.append(region)
+    return regions
+
+
+def native_image_regions(page):
+    """Return non-background images already associated with native text.
+
+    A large covered image is normally the scan behind a searchable PDF and is
+    deliberately omitted. Smaller covered images are genuine page content and
+    must still be preserved in the reconstructed document.
+    """
+    text_blocks = native_text_blocks(page)
+    page_area = max(float(page.rect.get_area()), 1.0)
+    regions = []
+    for region in embedded_image_regions(page):
+        alphanumeric = sum(character.isalnum() for character in text_in_region(text_blocks, region))
+        if (
+            alphanumeric >= MINIMUM_DIGITAL_ALPHANUMERIC_CHARACTERS
+            and region.get_area() / page_area < 0.65
+        ):
+            regions.append(region)
+    return regions
 
 
 def render_scale_for_page(page):
-    """Choose a safe OCR scale from the actual PDF page dimensions.
+    """Render near 300 DPI while bounding memory for unusually large pages."""
+    width = max(float(page.rect.width), 1.0)
+    height = max(float(page.rect.height), 1.0)
+    long_side_limit = MAX_OCR_LONG_SIDE / max(width, height)
+    pixel_limit = (MAX_OCR_PIXELS / (width * height)) ** 0.5
+    return max(
+        MINIMUM_OCR_SCALE,
+        min(TARGET_OCR_SCALE, long_side_limit, pixel_limit),
+    )
 
-    The former fixed 2.5x scale wastes GPU memory on large pages and can be
-    too low for small receipts.  Keep the long side around 2,400 pixels while
-    ensuring the short side has enough detail for small printed characters.
-    """
-    short_side = max(min(page.rect.width, page.rect.height), 1.0)
-    long_side = max(page.rect.width, page.rect.height, 1.0)
-    scale_for_detail = 1650 / short_side
-    scale_for_memory = 2400 / long_side
-    return max(1.75, min(3.0, max(scale_for_detail, min(scale_for_memory, 3.0))))
+
+def image_needs_denoising(image):
+    """Detect a meaningful amount of isolated high-contrast scan noise."""
+    sample = ImageOps.grayscale(image)
+    sample.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
+    baseline = sample.filter(ImageFilter.MedianFilter(size=3))
+    pixels = np.asarray(sample, dtype=np.int16)
+    median_pixels = np.asarray(baseline, dtype=np.int16)
+    impulse_ratio = float(np.mean(np.abs(pixels - median_pixels) >= 70))
+    return impulse_ratio >= 0.035
+
+
+def preprocess_ocr_image(image):
+    """Normalize a rendered page losslessly and denoise only noisy scans."""
+    image = ImageOps.exif_transpose(image).convert("RGB")
+    if image_needs_denoising(image):
+        image = image.filter(ImageFilter.MedianFilter(size=3))
+    image = ImageOps.autocontrast(image, cutoff=1)
+    return ImageEnhance.Contrast(image).enhance(1.08)
 
 
 def prepare_scanned_page_image(page):
@@ -290,9 +454,25 @@ def prepare_scanned_page_image(page):
     scale = render_scale_for_page(page)
     pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
     page_image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
-    page_image = ImageOps.exif_transpose(page_image)
-    page_image = ImageOps.autocontrast(page_image, cutoff=1)
-    return ImageEnhance.Contrast(page_image).enhance(1.08)
+    return preprocess_ocr_image(page_image)
+
+
+def prepare_page_region_image(page, region):
+    """Render one hybrid-page image region at the page's OCR resolution."""
+    scale = render_scale_for_page(page)
+    pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=region, alpha=False)
+    image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+    return preprocess_ocr_image(image)
+
+
+def add_fallback_region_image(document, region_image, section):
+    """Preserve a hybrid image when layout analysis returns no blocks."""
+    add_image_block(
+        document,
+        region_image,
+        (0, 0, region_image.width, region_image.height),
+        section,
+    )
 
 
 def order_positioned_items(items, bbox_getter, page_width):
@@ -355,13 +535,68 @@ def add_layout_blocks(document, result, page_image, section):
     ordered_blocks = order_positioned_items(
         normalized_blocks, lambda item: item[2], page_image.width
     )
-    for label, content, bbox in ordered_blocks:
+    for index, (label, content, bbox) in enumerate(ordered_blocks):
+        next_bbox = ordered_blocks[index + 1][2] if index + 1 < len(ordered_blocks) else None
+        gap_after = (
+            max(0.0, float(next_bbox[1]) - float(bbox[3]))
+            if bbox and next_bbox
+            else None
+        )
         if label == "table":
             add_html_table(document, content)
         elif label in {"image", "figure", "chart"}:
             add_image_block(document, page_image, bbox, section)
         else:
-            add_text_block(document, content, label)
+            add_text_block(
+                document,
+                content,
+                label,
+                bbox,
+                page_image,
+                section,
+                gap_after,
+            )
+
+
+def add_hybrid_page_content(
+    document, page, ocr_regions, structure, section, preserved_image_regions=None
+):
+    """Combine native text and OCR-only image regions in visual reading order."""
+    page_width = max(float(page.rect.width), 1.0)
+    usable_width = available_content_width(section)
+    items = [("text", block, block.get("bbox")) for block in native_text_blocks(page)]
+    items.extend(("ocr", region, tuple(region)) for region in ocr_regions)
+    items.extend(
+        ("image", region, tuple(region)) for region in (preserved_image_regions or [])
+    )
+
+    ordered_items = order_positioned_items(items, lambda item: item[2], page_width)
+    for index, (kind, content, bbox) in enumerate(ordered_items):
+        next_bbox = ordered_items[index + 1][2] if index + 1 < len(ordered_items) else None
+        gap_after = (
+            max(0.0, float(next_bbox[1]) - float(bbox[3]))
+            if bbox and next_bbox
+            else None
+        )
+        if kind == "text":
+            add_digital_text_block(
+                document, content, page_width, usable_width, gap_after
+            )
+            continue
+
+        region_image = prepare_page_region_image(page, content)
+        if kind == "image":
+            add_fallback_region_image(document, region_image, section)
+            continue
+        results = structure.predict(np.asarray(region_image))
+        produced_blocks = False
+        for result in results:
+            blocks = result.get("parsing_res_list", [])
+            if blocks:
+                produced_blocks = True
+                add_layout_blocks(document, result, region_image, section)
+        if not produced_blocks:
+            add_fallback_region_image(document, region_image, section)
 
 
 def report_progress(status_path, message):
@@ -429,11 +664,27 @@ def convert(pdf_path, output_path, language, status_path):
                 page_has_usable_text_layer(pdf_document.load_page(page_index))
                 for page_index in range(pdf_document.page_count)
             ]
+            page_ocr_regions = [
+                (
+                    hybrid_ocr_regions(pdf_document.load_page(page_index))
+                    if native_text_pages[page_index]
+                    else [pdf_document.load_page(page_index).rect]
+                )
+                for page_index in range(pdf_document.page_count)
+            ]
+            page_native_image_regions = [
+                (
+                    native_image_regions(pdf_document.load_page(page_index))
+                    if native_text_pages[page_index]
+                    else []
+                )
+                for page_index in range(pdf_document.page_count)
+            ]
             structure = None
-            if any(not uses_native_text for uses_native_text in native_text_pages):
+            if any(page_ocr_regions):
                 report_progress(
                     status_path,
-                    "Loading layout and table models for scanned pages (first use may take several minutes)...",
+                    "Loading OCR, layout and table models (first use may take several minutes)...",
                 )
                 os.environ.setdefault("PADDLE_PDX_MODEL_SOURCE", "BOS")
                 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
@@ -475,12 +726,31 @@ def convert(pdf_path, output_path, language, status_path):
                     else document.add_section(WD_SECTION.NEW_PAGE)
                 )
                 configure_section_from_pdf_page(section, page)
-                if native_text_pages[page_index]:
+                if (
+                    native_text_pages[page_index]
+                    and not page_ocr_regions[page_index]
+                    and not page_native_image_regions[page_index]
+                ):
                     report_progress(
                         status_path,
                         f"Extracting digital text from page {page_number} of {total_pages}...",
                     )
                     add_digital_page_text(document, page, section)
+                elif native_text_pages[page_index]:
+                    if page_ocr_regions[page_index] and structure is None:
+                        raise RuntimeError("The OCR engine was not initialized for a hybrid page.")
+                    report_progress(
+                        status_path,
+                        f"Analyzing hybrid page {page_number} of {total_pages}...",
+                    )
+                    add_hybrid_page_content(
+                        document,
+                        page,
+                        page_ocr_regions[page_index],
+                        structure,
+                        section,
+                        page_native_image_regions[page_index],
+                    )
                 else:
                     if structure is None:
                         raise RuntimeError("The OCR engine was not initialized for a scanned page.")

@@ -1,4 +1,4 @@
-﻿#version 0.1.1
+﻿#version 0.1.2
 from io import BytesIO
 import json
 from pathlib import Path
@@ -777,12 +777,15 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.scan_progress.set(max(0, min(percentage / 100, 1)))
         elif (
             status.startswith("Analyzing scanned page ")
+            or status.startswith("Analyzing hybrid page ")
             or status.startswith("Extracting digital text from page ")
             or status.startswith("Analyzing page ")
         ):
             try:
                 if status.startswith("Analyzing scanned page "):
                     page_status = status.removeprefix("Analyzing scanned page ")
+                elif status.startswith("Analyzing hybrid page "):
+                    page_status = status.removeprefix("Analyzing hybrid page ")
                 elif status.startswith("Extracting digital text from page "):
                     page_status = status.removeprefix("Extracting digital text from page ")
                 else:

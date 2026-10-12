@@ -1,6 +1,8 @@
 # Virtual environments and local configuration
 .venv/
 venv/
+env/
+ENV/
 .env
 .env.*
 !.env.example
@@ -11,11 +13,15 @@ __pycache__/
 
 # Tests, coverage, and static-analysis caches
 .pytest_cache/
+.hypothesis/
 .coverage
 .coverage.*
 coverage.xml
+junit.xml
 htmlcov/
 .mypy_cache/
+.pyre/
+.pytype/
 .ruff_cache/
 .tox/
 .nox/
@@ -24,14 +30,25 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+pip-wheel-metadata/
 
 # Runtime and local working files
 *.log
 *.tmp
 *.bak
+*.prof
 backup/
+
+# Temporary files created by Microsoft Office
+~$*.doc
+~$*.docx
+~$*.pdf
 
 # OS and IDE metadata (shared VS Code settings remain tracked)
 .idea/
 .DS_Store
 Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~

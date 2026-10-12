@@ -2,6 +2,7 @@
 
 from docx import Document
 from docx.oxml.ns import qn
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from PIL import Image
 
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from src.ocr_to_word_worker import (
     add_digital_page_text,
     add_html_table,
     add_layout_blocks,
+    add_text_block,
     normalized_text_lines,
     order_positioned_items,
 )
@@ -110,6 +112,47 @@ def test_add_layout_blocks_sorts_and_formats_mixed_ocr_content():
     assert document.paragraphs[0].style.name == "Heading 1"
     assert document.tables[0].cell(0, 0).text == "Cell"
     assert list(body_children[3].iter(qn("w:drawing")))
+
+
+def test_ocr_title_infers_centering_bold_and_visual_font_size():
+    document = Document()
+    page_image = Image.new("RGB", (1200, 1600), "white")
+
+    add_text_block(
+        document,
+        "Document title",
+        "title",
+        bbox=[240, 80, 960, 150],
+        page_image=page_image,
+        section=document.sections[0],
+        gap_after_pixels=35,
+    )
+
+    paragraph = document.paragraphs[0]
+    assert paragraph.style.name == "Heading 1"
+    assert paragraph.alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert paragraph.runs[0].bold is True
+    assert paragraph.runs[0].font.size.pt >= 14
+    assert paragraph.paragraph_format.space_after.pt > 2
+
+
+def test_ocr_caption_is_italic_and_centered():
+    document = Document()
+    page_image = Image.new("RGB", (1200, 1600), "white")
+
+    add_text_block(
+        document,
+        "Figure 1",
+        "figure_caption",
+        bbox=[420, 800, 780, 835],
+        page_image=page_image,
+        section=document.sections[0],
+    )
+
+    paragraph = document.paragraphs[0]
+    assert paragraph.style.name == "Caption"
+    assert paragraph.alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert paragraph.runs[0].italic is True
 
 
 def test_reading_order_keeps_columns_together():

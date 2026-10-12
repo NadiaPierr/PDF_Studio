@@ -5,12 +5,19 @@ import sys
 from types import SimpleNamespace
 
 import fitz
+import numpy as np
 import pytest
+from PIL import Image
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from ocr_to_word_worker import render_scale_for_page
+from ocr_to_word_worker import (
+    TARGET_OCR_SCALE,
+    image_needs_denoising,
+    preprocess_ocr_image,
+    render_scale_for_page,
+)
 
 
 def page_with_size(width, height):
@@ -21,19 +28,18 @@ def page_with_size(width, height):
 @pytest.mark.parametrize(
     ("width", "height", "expected_scale"),
     [
-        # A small receipt should favour legibility but remain capped.
-        (200, 300, 3.0),
-        # A normal A4 page keeps its long side near the 2,400-pixel target.
-        (595, 842, 2400 / 842),
+        # A small receipt and a normal A4 page are rendered at about 300 DPI.
+        (200, 300, TARGET_OCR_SCALE),
+        (595, 842, TARGET_OCR_SCALE),
         # A large page must not request an unnecessarily memory-heavy render.
-        (2000, 3000, 1.75),
+        (2000, 3000, 4200 / 3000),
     ],
 )
 def test_render_scale_uses_safe_range_for_page_sizes(width, height, expected_scale):
     scale = render_scale_for_page(page_with_size(width, height))
 
     assert scale == pytest.approx(expected_scale)
-    assert 1.75 <= scale <= 3.0
+    assert 1.25 <= scale <= TARGET_OCR_SCALE
 
 
 def test_render_scale_is_independent_of_page_orientation():
@@ -46,4 +52,23 @@ def test_render_scale_is_independent_of_page_orientation():
 def test_render_scale_handles_zero_dimensions_defensively():
     scale = render_scale_for_page(page_with_size(0, 0))
 
-    assert scale == 3.0
+    assert scale == pytest.approx(TARGET_OCR_SCALE)
+
+
+def test_noise_detection_leaves_clean_pages_untouched():
+    clean = Image.new("RGB", (300, 300), "white")
+
+    assert image_needs_denoising(clean) is False
+
+
+def test_impulse_noise_is_detected_and_reduced_before_ocr():
+    rng = np.random.default_rng(7)
+    pixels = np.full((300, 300, 3), 245, dtype=np.uint8)
+    noise_mask = rng.random((300, 300)) < 0.10
+    pixels[noise_mask] = 0
+    noisy = Image.fromarray(pixels, mode="RGB")
+
+    processed = preprocess_ocr_image(noisy)
+
+    assert image_needs_denoising(noisy) is True
+    assert np.asarray(processed).std() < np.asarray(noisy).std()
