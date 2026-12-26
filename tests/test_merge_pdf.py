@@ -13,16 +13,6 @@ import main
 from main import PDFEditorApp
 
 
-class RecordingWidget:
-    """Small stand-in for a CustomTkinter widget used by the merge action."""
-
-    def __init__(self):
-        self.calls = []
-
-    def configure(self, **kwargs):
-        self.calls.append(kwargs)
-
-
 def create_pdf(path, page_texts):
     with fitz.open() as document:
         for text in page_texts:
@@ -34,12 +24,10 @@ def create_pdf(path, page_texts):
 def merge_app():
     """Return the minimum app state needed by ``merge_pdf_files``."""
     app = SimpleNamespace(
-        merge_button=RecordingWidget(),
-        convert_button=RecordingWidget(),
-        status_label=RecordingWidget(),
-        pdf_path=None,
-        update_idletasks=lambda: None,
+        show_working=lambda *_args: None,
+        saved=[],
     )
+    app.show_saved = app.saved.append
     app.load_pdf_calls = []
     app.load_pdf = app.load_pdf_calls.append
     return app
@@ -53,18 +41,13 @@ def test_merge_pdf_files_combines_pages_in_selected_order(tmp_path, monkeypatch)
     create_pdf(second_pdf, ["Third page"])
 
     app = merge_app()
-    info_messages = []
-    monkeypatch.setattr(
-        main.filedialog, "askopenfilenames", lambda **_kwargs: (str(first_pdf), str(second_pdf))
-    )
     monkeypatch.setattr(
         main.filedialog, "asksaveasfilename", lambda **_kwargs: str(output_pdf)
     )
-    monkeypatch.setattr(main.messagebox, "showinfo", lambda *args: info_messages.append(args))
     monkeypatch.setattr(main.messagebox, "showwarning", lambda *_args: None)
     monkeypatch.setattr(main.messagebox, "showerror", lambda *_args: None)
 
-    PDFEditorApp.merge_pdf_files(app)
+    PDFEditorApp.merge_pdf_files(app, [first_pdf, second_pdf])
 
     assert output_pdf.is_file()
     with fitz.open(output_pdf) as merged_pdf:
@@ -75,4 +58,4 @@ def test_merge_pdf_files_combines_pages_in_selected_order(tmp_path, monkeypatch)
             "Third page",
         ]
     assert app.load_pdf_calls == [output_pdf]
-    assert info_messages == [("Merge complete", "The merged PDF was saved successfully.")]
+    assert app.saved == [output_pdf]

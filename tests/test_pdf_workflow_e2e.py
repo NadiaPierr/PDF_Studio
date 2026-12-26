@@ -18,16 +18,6 @@ import main
 from main import PDFEditorApp
 
 
-class RecordingWidget:
-    def configure(self, **_kwargs):
-        pass
-
-
-class RecordingDialog:
-    def destroy(self):
-        pass
-
-
 def create_source_pdf(path):
     """Create a small document representative of the application's input."""
     # The default PDF font used by PyMuPDF cannot preserve Greek characters in
@@ -50,11 +40,9 @@ def split_app(source_pdf, source_path):
     app = SimpleNamespace(
         pdf_document=source_pdf,
         pdf_path=source_path,
-        split_button=RecordingWidget(),
-        status_label=RecordingWidget(),
-        update_idletasks=lambda: None,
+        show_working=lambda *_args: None,
+        show_saved=lambda _path: None,
     )
-    app.load_pdf = lambda _path: None
     app.parse_page_selection = lambda selection, total_pages: PDFEditorApp.parse_page_selection(
         None, selection, total_pages
     )
@@ -62,15 +50,11 @@ def split_app(source_pdf, source_path):
 
 
 def merge_app():
-    app = SimpleNamespace(
-        merge_button=RecordingWidget(),
-        convert_button=RecordingWidget(),
-        status_label=RecordingWidget(),
-        pdf_path=None,
-        update_idletasks=lambda: None,
+    return SimpleNamespace(
+        show_working=lambda *_args: None,
+        show_saved=lambda _path: None,
+        load_pdf=lambda _path: None,
     )
-    app.load_pdf = lambda _path: None
-    return app
 
 
 def page_ids(pdf_path):
@@ -85,31 +69,23 @@ def test_user_can_split_then_merge_and_reopen_the_result(tmp_path, monkeypatch):
     merged_path = tmp_path / "final.pdf"
     create_source_pdf(source_path)
 
-    monkeypatch.setattr(main.messagebox, "showinfo", lambda *_args: None)
     monkeypatch.setattr(main.messagebox, "showwarning", lambda *_args: None)
     monkeypatch.setattr(main.messagebox, "showerror", lambda *_args: None)
 
-    # A user selects the first and third source pages in the Split dialog.
+    # A user selects the first and third source pages on the Extract pages screen.
     monkeypatch.setattr(
         main.filedialog, "asksaveasfilename", lambda **_kwargs: str(split_path)
     )
     with fitz.open(source_path) as source_pdf:
-        PDFEditorApp.split_pdf_pages(
-            split_app(source_pdf, source_path), "1, 3", RecordingDialog()
-        )
+        PDFEditorApp.split_pdf_pages(split_app(source_pdf, source_path), "1, 3")
 
     assert page_ids(split_path) == (2, ["alpha", "gamma"])
 
     # The user then merges that result with the original document.
     monkeypatch.setattr(
-        main.filedialog,
-        "askopenfilenames",
-        lambda **_kwargs: (str(split_path), str(source_path)),
-    )
-    monkeypatch.setattr(
         main.filedialog, "asksaveasfilename", lambda **_kwargs: str(merged_path)
     )
-    PDFEditorApp.merge_pdf_files(merge_app())
+    PDFEditorApp.merge_pdf_files(merge_app(), [split_path, source_path])
 
     assert merged_path.is_file()
     assert page_ids(merged_path) == (5, ["alpha", "gamma", "alpha", "beta", "gamma"])

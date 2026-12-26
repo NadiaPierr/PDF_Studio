@@ -1,7 +1,8 @@
-﻿from io import BytesIO
+from io import BytesIO
 import json
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,13 +19,25 @@ from docx.oxml.ns import qn
 from docx.shared import Pt
 from pdf2docx import Converter
 from PIL import Image, ImageDraw, ImageOps, ImageTk
-from tkinterdnd2 import DND_FILES, TkinterDnD
+from tkinterdnd2 import TkinterDnD
+from pdf_edits import PdfEdits
+from ui_toolbar import MARKUP_NAMES
 from word_to_pdf import convert_word_to_pdf
-from ui_icons import draw_icon, icon
+from ui_shell import DESK, LANGUAGES, WorkspaceUI
 from version import __version__
 
 
-class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
+PDF_SUFFIXES = {".pdf"}
+WORD_SUFFIXES = {".doc", ".docx"}
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+FILE_PATTERNS = {
+    "merge": ("PDF files", "*.pdf"),
+    "word": ("Word documents", "*.doc *.docx"),
+    "images": ("Image files", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"),
+}
+
+
+class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
     def __init__(self):
         super().__init__()
         self.TkdndVersion = TkinterDnD._require(self)
@@ -33,11 +46,11 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.geometry("1240x780")
         self.minsize(980, 640)
         self.after(0, self.open_maximized)
-        self.configure(fg_color=("#f4f6fa", "#10141e"))
+        self.configure(fg_color=DESK)
 
+        self.edits = None
         self.pdf_document = None
         self.pdf_path = None
-        self.word_path = None
         self.current_page_index = 0
         self.preview_image = None
         self.preview_base_image = None
@@ -57,402 +70,88 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.scan_to_word_process_lock = threading.Lock()
         self.scan_to_word_cancel_requested = threading.Event()
         self.scan_to_word_poll_job = None
-        self.tools_scroll_update_job = None
 
         ctk.set_appearance_mode("System")
         ctk.set_default_color_theme("blue")
 
         self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self.close_window)
 
     def open_maximized(self):
         try:
             self.state("zoomed")
         except Exception:
             self.attributes("-fullscreen", True)
-        self.after(100, self.center_preview_placeholder)
 
-    def _build_ui(self):
-        self.grid_columnconfigure(1, weight=1)
-        self.grid_rowconfigure(0, weight=1)
+    def close_window(self):
+        if self.resolve_unsaved_changes():
+            self.destroy()
 
-        sidebar = ctk.CTkFrame(
-            self,
-            width=292,
-            corner_radius=0,
-            fg_color=("#ffffff", "#171d2a"),
-            border_width=0,
+    # Opening files
+
+    def is_converting(self):
+        return self.scan_to_word_poll_job is not None
+
+    def block_while_converting(self):
+        """Tell the user why another file cannot be opened yet."""
+        if not self.is_converting():
+            return False
+        messagebox.showinfo(
+            "Conversion running", "Wait for the conversion to finish, or cancel it first."
         )
-        sidebar.grid(row=0, column=0, sticky="nsw")
-        sidebar.grid_propagate(False)
-        sidebar.grid_columnconfigure(0, weight=1)
-        sidebar.grid_rowconfigure(4, weight=1)
-
-        brand = ctk.CTkFrame(sidebar, fg_color="transparent")
-        brand.grid(row=0, column=0, padx=20, pady=(20, 16), sticky="ew")
-        brand.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(
-            brand, text="", image=icon("pdf", 23, "#ffffff", "#ffffff"),
-            width=42, height=42, corner_radius=12, fg_color="#4f46e5",
-        ).grid(row=0, column=0, padx=(0, 10))
-        ctk.CTkLabel(
-            brand, text="PDF Studio", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=22, weight="bold"),
-            text_color=("#172033", "#f1f5f9"),
-        ).grid(row=0, column=1, sticky="w")
-
-        self.open_button = ctk.CTkButton(
-            sidebar, text="Open PDF", image=icon("folder", 20, "#ffffff", "#ffffff"),
-            compound="left", height=46, corner_radius=10,
-            font=ctk.CTkFont(size=15, weight="bold"),
-            fg_color=("#4f46e5", "#4f46e5"), hover_color=("#4338ca", "#6366f1"),
-            command=self.open_pdf,
-        )
-        self.open_button.grid(row=1, column=0, padx=20, pady=(0, 14), sticky="ew")
-
-        document_card = ctk.CTkFrame(
-            sidebar, corner_radius=12, fg_color=("#f8fafc", "#202838"),
-            border_width=1, border_color=("#e6eaf0", "#303b4e"),
-        )
-        document_card.grid(row=2, column=0, padx=20, pady=(0, 16), sticky="ew")
-        document_card.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(
-            document_card, text=" Document", image=icon("document", 16), compound="left", anchor="w",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=("#64748b", "#a5b4fc"),
-        ).grid(row=0, column=0, padx=15, pady=(13, 6), sticky="ew")
-        self.file_label = ctk.CTkLabel(
-            document_card, text="No document open", anchor="w", justify="left",
-            wraplength=200, font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=("#0f172a", "#ffffff"),
-        )
-        self.file_label.grid(row=1, column=0, padx=15, sticky="ew")
-        self.page_label = ctk.CTkLabel(
-            document_card, text="PDF preview", anchor="w",
-            text_color=("#475569", "#cbd5e1"), font=ctk.CTkFont(size=12),
-        )
-        self.page_label.grid(row=2, column=0, padx=15, pady=(4, 13), sticky="ew")
-
-        ctk.CTkLabel(
-            sidebar, text="Tools", anchor="w", font=ctk.CTkFont(size=12, weight="bold"),
-            text_color=("#334155", "#e2e8f0"),
-        ).grid(row=3, column=0, padx=26, pady=(0, 9), sticky="ew")
-
-        tools = ctk.CTkScrollableFrame(
-            sidebar, fg_color="transparent", corner_radius=0,
-            scrollbar_button_color=("#cbd5e1", "#334155"),
-            scrollbar_button_hover_color=("#94a3b8", "#475569"),
-        )
-        self.tools_frame = tools
-        tools.grid(row=4, column=0, padx=(16, 10), pady=0, sticky="nsew")
-        tools.grid_columnconfigure(0, weight=1)
-
-        def action(parent, row, text, icon_name, command, enabled=True, primary=False):
-            button = ctk.CTkButton(
-                parent, text=text, height=42, corner_radius=9, anchor="w",
-                image=icon(icon_name, 18, "#4338ca", "#c7d2fe") if primary else icon(icon_name),
-                compound="left",
-                font=ctk.CTkFont(size=13, weight="bold"),
-                fg_color=(("#eef2ff", "#2c3155") if primary else ("#f8fafc", "#202838")),
-                hover_color=(("#e0e7ff", "#383e70") if primary else ("#eef2f6", "#303b4e")),
-                text_color=(("#4338ca", "#c7d2fe") if primary else ("#1e293b", "#f1f5f9")),
-                text_color_disabled=("#94a3b8", "#64748b"),
-                border_width=1,
-                border_color=(("#dbe2ff", "#3e4779") if primary else ("#e6eaf0", "#303b4e")),
-                command=command, state="normal" if enabled else "disabled",
-            )
-            button.grid(row=row, column=0, padx=6, pady=3, sticky="ew")
-            return button
-
-        self.convert_button = action(tools, 0, "PDF to Word", "word", self.convert_pdf_to_word, False, True)
-        self.scan_to_word_button = action(tools, 1, "Scan to Word (OCR)", "scan", self.show_scan_to_word_dialog, False)
-
-        create_tools = self.build_expandable_section(tools, 2, "Create PDF", "create")
-        self.word_to_pdf_button = action(create_tools, 0, "Word to PDF", "pdf", self.choose_word_to_pdf)
-        self.images_to_pdf_button = action(create_tools, 1, "Images to PDF", "image", self.convert_images_to_pdf)
-
-        organize_tools = self.build_expandable_section(tools, 3, "Organize & extract", "organize")
-        self.merge_button = action(organize_tools, 0, "Merge PDF files", "merge", self.merge_pdf_files)
-        self.split_button = action(organize_tools, 1, "Split PDF", "split", self.show_split_pdf_dialog, False)
-        self.extract_button = action(organize_tools, 2, "Extract text", "text", self.toggle_extract_mode, False)
-
-        self.scan_progress = ctk.CTkProgressBar(
-            sidebar, mode="indeterminate", height=5, corner_radius=3,
-            progress_color="#6366f1",
-        )
-        self.scan_progress.grid(row=6, column=0, padx=22, pady=(8, 4), sticky="ew")
-        self.scan_progress.grid_remove()
-
-        self.cancel_scan_button = ctk.CTkButton(
-            sidebar, text="Cancel conversion", image=icon("close", 16, "#ffffff", "#ffffff"),
-            height=36, corner_radius=8,
-            fg_color=("#dc2626", "#b91c1c"), hover_color=("#b91c1c", "#dc2626"),
-            command=self.cancel_scan_to_word,
-        )
-        self.cancel_scan_button.grid(row=7, column=0, padx=22, pady=(4, 8), sticky="ew")
-        self.cancel_scan_button.grid_remove()
-
-        footer = ctk.CTkFrame(
-            sidebar, corner_radius=10, fg_color=("#f8fafc", "#202838"),
-            border_width=1, border_color=("#e6eaf0", "#303b4e"),
-        )
-        footer.grid(row=8, column=0, padx=24, pady=(12, 18), sticky="sew")
-        footer.grid_columnconfigure(0, weight=1)
-        self.status_label = ctk.CTkLabel(
-            footer, text="Ready", text_color=("#475569", "#cbd5e1"),
-            anchor="w", justify="left", wraplength=200,
-            font=ctk.CTkFont(size=12, weight="bold"),
-        )
-        self.status_label.grid(row=0, column=0, padx=12, pady=(10, 8), sticky="ew")
-        settings = self.build_expandable_section(footer, 1, "Appearance", "appearance")
-        self.theme_selector = ctk.CTkSegmentedButton(
-            settings, values=["System", "Light", "Dark"], height=30,
-            selected_color="#4f46e5", selected_hover_color="#4338ca",
-            font=ctk.CTkFont(size=11), command=self.change_theme,
-        )
-        self.theme_selector.grid(row=0, column=0, padx=6, pady=(4, 8), sticky="ew")
-        self.theme_selector.set("System")
-
-        preview_area = ctk.CTkFrame(self, fg_color=("#f4f6fa", "#10141e"), corner_radius=0)
-        preview_area.grid(row=0, column=1, padx=0, pady=0, sticky="nsew")
-        preview_area.grid_columnconfigure(0, weight=1)
-        preview_area.grid_rowconfigure(1, weight=1)
-
-        top_bar = ctk.CTkFrame(preview_area, fg_color="transparent")
-        top_bar.grid(row=0, column=0, columnspan=2, padx=30, pady=(20, 14), sticky="ew")
-        top_bar.grid_columnconfigure(0, weight=1)
-
-        self.page_number_label = ctk.CTkLabel(
-            top_bar,
-            text="Preview",
-            font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
-            text_color=("#1e293b", "#f1f5f9"),
-            anchor="w",
-        )
-        self.page_number_label.grid(row=0, column=0, sticky="w")
-
-        zoom_controls = ctk.CTkFrame(top_bar, fg_color=("#ffffff", "#202838"),
-                                     corner_radius=10, border_width=1,
-                                     border_color=("#e6eaf0", "#303b4e"))
-        zoom_controls.grid(row=0, column=1, sticky="e")
-        zoom_controls.grid_columnconfigure((0, 1, 2), weight=0)
-
-        self.zoom_out_button = ctk.CTkButton(
-            zoom_controls,
-            text="", image=icon("zoom_out", 19), width=38, height=36, corner_radius=8,
-            fg_color="transparent", text_color=("#334155", "#e2e8f0"),
-            hover_color=("#e2e8f0", "#2a3442"),
-            command=self.zoom_out,
-            state="disabled",
-        )
-        self.zoom_out_button.grid(row=0, column=0, padx=(4, 2), pady=4)
-
-        self.zoom_label = ctk.CTkLabel(
-            zoom_controls,
-            text="100%",
-            width=58,
-            text_color=("#475569", "#cbd5e1"), font=ctk.CTkFont(size=12, weight="bold"),
-        )
-        self.zoom_label.grid(row=0, column=1, padx=(0, 6))
-
-        self.zoom_in_button = ctk.CTkButton(
-            zoom_controls,
-            text="", image=icon("zoom_in", 19),
-            width=38, height=36, corner_radius=8,
-            fg_color="transparent", text_color=("#334155", "#e2e8f0"),
-            hover_color=("#e2e8f0", "#2a3442"),
-            command=self.zoom_in,
-            state="disabled",
-        )
-        self.zoom_in_button.grid(row=0, column=2)
-
-        self.zoom_reset_button = ctk.CTkButton(
-            zoom_controls,
-            text="Fit", image=icon("fit", 18), width=68, height=36, corner_radius=8,
-            fg_color="transparent", text_color=("#334155", "#e2e8f0"),
-            hover_color=("#e2e8f0", "#2a3442"),
-            command=self.reset_zoom,
-            state="disabled",
-        )
-        self.zoom_reset_button.grid(row=0, column=3, padx=(4, 4), pady=4)
-
-        self.preview_frame = ctk.CTkFrame(
-            preview_area,
-            fg_color=("#e9edf4", "#141b28"), corner_radius=14,
-            border_width=1, border_color=("#dbe2ea", "#263241"),
-        )
-        self.preview_frame.grid(row=1, column=0, padx=(30, 10), pady=(0, 24), sticky="nsew")
-        self.preview_frame.grid_columnconfigure(0, weight=1)
-        self.preview_frame.grid_rowconfigure(0, weight=1)
-        self.preview_frame.bind("<Configure>", self.schedule_preview_rerender)
-
-        self.preview_canvas = tk.Canvas(
-            self.preview_frame,
-            bg=self.preview_background_color(),
-            bd=0,
-            highlightthickness=0,
-        )
-        self.preview_canvas.grid(row=0, column=0, sticky="nsew")
-        self.preview_placeholder_icon = ImageTk.PhotoImage(
-            draw_icon("document", "#818cf8").resize((64, 64), Image.Resampling.LANCZOS)
-        )
-        self.preview_canvas.create_image(0, 0, image=self.preview_placeholder_icon,
-                                         tags=("placeholder_icon",))
-        self.preview_canvas.create_text(
-            0, 0, text="Open a PDF to get started",
-            fill="#334155", font=("Segoe UI", 18, "bold"),
-            tags=("placeholder_title",),
-        )
-        self.preview_canvas.create_text(
-            0, 0, text="Drag a PDF here or use Open PDF (Ctrl+O)",
-            fill="#64748b", font=("Segoe UI", 12),
-            tags=("placeholder",),
-        )
-        self.update_placeholder_colors()
-        self.after(0, self.center_preview_placeholder)
-        self.preview_canvas.bind("<ButtonPress-1>", self.start_text_selection)
-        self.preview_canvas.bind("<B1-Motion>", self.update_text_selection)
-        self.preview_canvas.bind("<ButtonRelease-1>", self.finish_text_selection)
-        self.preview_canvas.bind("<Configure>", self.on_preview_canvas_configure)
-
-        self.enable_drag_and_drop()
-
-        self.page_scrollbar = ctk.CTkScrollbar(
-            preview_area,
-            orientation="vertical",
-            command=self.on_page_scroll,
-            width=16,
-        )
-        self.page_scrollbar.grid(row=1, column=1, padx=(0, 20), pady=(12, 36), sticky="ns")
-        self.page_scrollbar.set(0, 1)
-        self.page_scrollbar.grid_remove()
-        self.preview_canvas.configure(yscrollcommand=self.on_canvas_scroll)
-
-        self.bind("<MouseWheel>", self.on_mouse_wheel)
-        self.bind("<Control-o>", lambda _event: self.open_pdf())
-        self.bind("<Control-plus>", lambda _event: self.zoom_in())
-        self.bind("<Control-minus>", lambda _event: self.zoom_out())
-        self.bind("<Configure>", self.schedule_tools_scrollbar_update, add="+")
-        self.schedule_tools_scrollbar_update()
-
-    def build_expandable_section(self, parent, row, title, icon_name):
-        """Keep secondary controls available without occupying space until opened."""
-        section = ctk.CTkFrame(parent, fg_color="transparent")
-        section.grid(row=row, column=0, padx=6, pady=(8, 2), sticky="ew")
-        section.grid_columnconfigure(0, weight=1)
-
-        content = ctk.CTkFrame(section, fg_color="transparent")
-        content.grid_columnconfigure(0, weight=1)
-        content.grid(row=1, column=0, sticky="ew")
-        content.grid_remove()
-
-        def toggle():
-            if content.winfo_manager():
-                content.grid_remove()
-                disclosure.configure(text=f"{title}  \u203a")
-            else:
-                content.grid()
-                disclosure.configure(text=f"{title}  \u2304")
-            self.schedule_tools_scrollbar_update()
-
-        disclosure = ctk.CTkButton(
-            section, text=f"{title}  \u203a", image=icon(icon_name),
-            compound="left", anchor="w", height=38,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            fg_color="transparent", hover_color=("#e2e8f0", "#334155"),
-            text_color=("#334155", "#e2e8f0"), command=toggle,
-        )
-        disclosure.grid(row=0, column=0, sticky="ew")
-        return content
-
-    def schedule_tools_scrollbar_update(self, _event=None):
-        if self.tools_scroll_update_job is not None:
-            self.after_cancel(self.tools_scroll_update_job)
-        self.tools_scroll_update_job = self.after(80, self.update_tools_scrollbar_visibility)
-
-    def update_tools_scrollbar_visibility(self):
-        self.tools_scroll_update_job = None
-        if not hasattr(self, "tools_frame"):
-            return
-
-        tools = self.tools_frame
-        tools.update_idletasks()
-        content_height = tools.grid_bbox()[3]
-        viewport = getattr(tools, "_parent_frame", tools)
-        available_height = viewport.winfo_height()
-        scrollbar = getattr(tools, "_scrollbar", None)
-        if scrollbar is None:
-            return
-
-        if content_height > available_height + 2:
-            scrollbar.grid()
-        else:
-            scrollbar.grid_remove()
-
-    def preview_background_color(self):
-        return "#141b28" if ctk.get_appearance_mode() == "Dark" else "#e9edf4"
-
-    def enable_drag_and_drop(self):
-        for widget in (self, self.preview_frame, self.preview_canvas):
-            widget.drop_target_register(DND_FILES)
-            widget.dnd_bind("<<Drop>>", self.on_file_drop)
-
-    def change_theme(self, theme):
-        ctk.set_appearance_mode(theme)
-        if hasattr(self, "preview_canvas"):
-            self.preview_canvas.configure(bg=self.preview_background_color())
-            self.update_placeholder_colors()
-
-    def update_placeholder_colors(self):
-        dark = ctk.get_appearance_mode() == "Dark"
-        self.preview_canvas.itemconfigure("placeholder_title", fill="#e2e8f0" if dark else "#334155")
-        self.preview_canvas.itemconfigure("placeholder", fill="#94a3b8" if dark else "#64748b")
+        return True
 
     def on_file_drop(self, event):
-        file_paths = self.tk.splitlist(event.data)
-        if not file_paths:
-            return
+        self.open_paths([Path(path) for path in self.tk.splitlist(event.data)])
 
-        dropped_path = Path(file_paths[0])
-        if dropped_path.suffix.lower() == ".pdf":
-            self.load_pdf(dropped_path)
-        elif dropped_path.suffix.lower() in {".doc", ".docx"}:
-            self.load_word_document(dropped_path)
-            self.convert_word_file_to_pdf(dropped_path)
+    def choose_file(self):
+        if self.block_while_converting():
+            return
+        patterns = " ".join(pattern for _name, pattern in FILE_PATTERNS.values())
+        file_paths = filedialog.askopenfilenames(
+            title="Open file",
+            filetypes=[("PDF, Word or images", patterns), *FILE_PATTERNS.values()],
+        )
+        self.open_paths([Path(path) for path in file_paths])
+
+    def choose_files_for(self, kind, add=False):
+        options = {"title": "Select files", "filetypes": [FILE_PATTERNS[kind]]}
+        if kind == "word":
+            file_path = filedialog.askopenfilename(**options)
+            file_paths = [file_path] if file_path else []
         else:
-            messagebox.showwarning("Unsupported file", "Drop a PDF or Word document.")
+            file_paths = filedialog.askopenfilenames(**options)
+        if file_paths:
+            self.show_files(kind, [*(self.file_list if add else []), *file_paths])
 
-    def open_pdf(self):
-        file_path = filedialog.askopenfilename(
-            title="Select PDF",
-            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
-        )
-
-        if not file_path:
+    def open_paths(self, paths):
+        """Send opened or dropped files to the screen that handles their type."""
+        if not paths or self.block_while_converting():
             return
 
-        self.load_pdf(Path(file_path))
-
-    def choose_word_to_pdf(self):
-        file_path = filedialog.askopenfilename(
-            title="Select Word document",
-            filetypes=[("Word documents", "*.doc *.docx"), ("All files", "*.*")],
-        )
-        if file_path:
-            self.load_word_document(Path(file_path))
-            self.convert_word_file_to_pdf(Path(file_path))
-
-    def load_word_document(self, file_path):
-        self.word_path = Path(file_path)
-        self.file_label.configure(text=self.word_path.name)
-        self.page_label.configure(text="Word document  •  Ready to convert")
-        self.page_number_label.configure(text="Word to PDF")
-        self.status_label.configure(text="Word document selected")
-        self.set_document_action_states("word")
-
-    def convert_word_file_to_pdf(self, file_path=None):
-        source = Path(file_path) if file_path else self.word_path
-        if source is None:
+        suffixes = {path.suffix.lower() for path in paths}
+        if suffixes <= PDF_SUFFIXES:
+            kind = "merge"
+        elif suffixes <= IMAGE_SUFFIXES:
+            kind = "images"
+        elif suffixes <= WORD_SUFFIXES and len(paths) == 1:
+            kind = "word"
+        else:
+            messagebox.showwarning(
+                "Unsupported files", "Open PDFs, images or one Word document, without mixing them."
+            )
             return
+
+        if self.screen == "files" and self.file_kind == kind and kind != "word":
+            self.show_files(kind, [*self.file_list, *paths])
+        elif not self.resolve_unsaved_changes():
+            return
+        elif kind == "merge" and len(paths) == 1:
+            self.load_pdf(paths[0])
+        else:
+            self.show_files(kind, paths)
+
+    def convert_word_file_to_pdf(self, source):
         output_path = filedialog.asksaveasfilename(
             title="Save PDF",
             defaultextension=".pdf",
@@ -461,84 +160,95 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         )
         if not output_path:
             return
-        self.word_to_pdf_button.configure(state="disabled")
-        self.status_label.configure(text="Converting Word to PDF...")
-        self.update_idletasks()
+        self.show_working("Converting to PDF")
         try:
             result = convert_word_to_pdf(source, output_path)
         except Exception as exc:
-            self.status_label.configure(text="Word conversion failed")
             messagebox.showerror("Conversion error", str(exc))
-        else:
-            self.status_label.configure(text=f"Saved: {result.name}")
-            messagebox.showinfo("Conversion complete", "The PDF was saved successfully.")
-        finally:
-            self.word_to_pdf_button.configure(state="normal")
-
-    def set_document_action_states(self, document_type):
-        pdf_state = "normal" if document_type == "pdf" else "disabled"
-        for button in (
-            self.convert_button,
-            self.extract_button,
-            self.scan_to_word_button,
-            self.split_button,
-        ):
-            button.configure(state=pdf_state)
-        self.word_to_pdf_button.configure(
-            state="disabled" if document_type == "pdf" else "normal"
-        )
-        self.merge_button.configure(state="disabled" if document_type == "word" else "normal")
-        self.images_to_pdf_button.configure(state="normal" if document_type is None else "disabled")
+            self.show_screen("files")
+            return
+        self.load_pdf(result)
+        self.show_saved(result)
 
     def load_pdf(self, file_path):
         try:
-            document = fitz.open(str(file_path))
+            edits = PdfEdits(Path(file_path).read_bytes())
         except Exception as exc:
             messagebox.showerror("Error", f"Could not open the PDF file.\n\n{exc}")
             return
 
-        if document.page_count == 0:
-            document.close()
+        if edits.document.page_count == 0:
+            edits.document.close()
             messagebox.showwarning("Empty PDF", "This PDF does not contain any pages.")
             return
 
-        if self.pdf_document is not None:
-            self.pdf_document.close()
-
-        self.pdf_document = document
+        self.close_pdf()
+        self.edits = edits
+        self.pdf_document = edits.document
         self.pdf_path = Path(file_path)
-        self.word_path = None
-        self.current_page_index = 0
-
-        self.file_label.configure(text=self.pdf_path.name)
-        self.status_label.configure(text="Document loaded")
-        self.set_document_action_states("pdf")
-        self.preview_base_image = None
-        self.exit_extract_mode(update_status=False)
-        self.zoom = 1.0
-        self.set_zoom_controls_state("normal")
-        self.page_scrollbar.grid()
+        self.set_tool("select")
+        self.show_screen("tools")
+        # The page is fitted to the preview, so its final size must be known.
+        self.update_idletasks()
         self.render_current_page()
 
-    def convert_pdf_to_word(self):
-        if self.pdf_path is None:
-            messagebox.showwarning("No PDF", "Open a PDF file first.")
-            return
+    def close_pdf(self):
+        self.finish_text(keep=False)
+        self.selected_item = None
+        self.edits = None
+        if self.pdf_document is not None:
+            self.pdf_document.close()
+        self.pdf_document = None
+        self.pdf_path = None
+        self.current_page_index = 0
+        self.zoom = 1.0
+        self.preview_base_image = None
+        self.preview_images = []
+        self.page_layouts = []
+        self.preview_canvas.delete("all")
 
-        initial_file = f"{self.pdf_path.stem}.docx"
+    # PDF to Word
+
+    def document_has_scans(self):
+        return any(self.page_is_scan(page) for page in self.pdf_document)
+
+    @staticmethod
+    def page_is_scan(page):
+        """A scan is a page-sized picture with no text, or only an OCR text layer."""
+        page_area = max(page.rect.get_area(), 1.0)
+        has_page_image = any(
+            (fitz.Rect(image["bbox"]) & page.rect).get_area() / page_area >= 0.5
+            for image in page.get_image_info()
+        )
+        if not has_page_image:
+            return False
+        characters = sum(character.isalnum() for character in page.get_text("text"))
+        has_ocr_layer = any("glyphless" in str(font[3]).lower() for font in page.get_fonts())
+        return characters < 40 or has_ocr_layer
+
+    def convert_document(self):
+        # The converters read the file on disk.
+        if not self.resolve_unsaved_changes("Otherwise the Word file will not include them."):
+            return
         output_path = filedialog.asksaveasfilename(
             title="Save Word file",
             defaultextension=".docx",
-            initialfile=initial_file,
-            filetypes=[("Word document", "*.docx"), ("All files", "*.*")],
+            initialfile=f"{self.pdf_path.stem}.docx",
+            filetypes=[("Word document", "*.docx")],
         )
-
         if not output_path:
             return
+        if self.ocr_enabled.get():
+            self.start_scan_to_word(
+                Path(output_path), LANGUAGES[self.ocr_language.get()], self.ocr_curved.get()
+            )
+        else:
+            self.convert_pdf_to_word(output_path)
 
-        self.convert_button.configure(state="disabled")
-        self.status_label.configure(text="Converting PDF to Word...")
-        self.update_idletasks()
+    def convert_pdf_to_word(self, output_path):
+        self.show_working(
+            "Converting to Word", "The window may not respond until this is done."
+        )
 
         converter = None
         try:
@@ -553,111 +263,25 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.optimize_word_symbols(output_path)
         except Exception as exc:
             messagebox.showerror("Conversion error", f"Could not convert the PDF file.\n\n{exc}")
-            self.status_label.configure(text="Conversion failed.")
+            self.show_screen("convert")
             return
         finally:
             if converter is not None:
                 converter.close()
 
-            self.convert_button.configure(state="normal")
+        self.show_saved(output_path)
 
-        self.status_label.configure(text=f"Saved: {Path(output_path).name}")
-        messagebox.showinfo("Conversion complete", "The Word file was saved successfully.")
-
-    def show_scan_to_word_dialog(self):
-        if self.pdf_path is None:
-            messagebox.showwarning("No PDF", "Open a PDF file first.")
-            return
-
-        dialog = ctk.CTkToplevel(self)
-        dialog.title("Scan PDF to Word")
-        dialog.geometry("430x300")
-        dialog.resizable(False, False)
-        dialog.transient(self)
-        dialog.grab_set()
-        dialog.grid_columnconfigure(0, weight=1)
-
-        ctk.CTkLabel(
-            dialog,
-            text="Convert a scanned PDF to editable Word text",
-            font=ctk.CTkFont(size=17, weight="bold"),
-            wraplength=370,
-            justify="left",
-        ).grid(row=0, column=0, padx=24, pady=(24, 8), sticky="w")
-        ctk.CTkLabel(
-            dialog,
-            text="Choose the document language. The first use may download the OCR model.",
-            wraplength=370,
-            justify="left",
-            text_color=("#667085", "#9aa4b2"),
-        ).grid(row=1, column=0, padx=24, pady=(0, 18), sticky="w")
-
-        language = tk.StringVar(value="Greek (Ελληνικά)")
-        ctk.CTkOptionMenu(
-            dialog,
-            values=["Greek (Ελληνικά)", "English", "Chinese"],
-            variable=language,
-        ).grid(row=2, column=0, padx=24, pady=(0, 14), sticky="ew")
-
-        curved_pages = tk.BooleanVar(value=False)
-        ctk.CTkCheckBox(
-            dialog,
-            text="Photographed or curved pages (slower)",
-            variable=curved_pages,
-        ).grid(row=3, column=0, padx=24, pady=(0, 20), sticky="w")
-
-        controls = ctk.CTkFrame(dialog, fg_color="transparent")
-        controls.grid(row=4, column=0, padx=24, pady=(0, 22), sticky="ew")
-        controls.grid_columnconfigure(0, weight=1)
-        ctk.CTkButton(
-            controls,
-            text="Cancel", image=icon("close", 16, "#ffffff", "#ffffff"),
-            width=110,
-            fg_color=("#475467", "#475467"),
-            hover_color=("#344054", "#667085"),
-            command=dialog.destroy,
-        ).grid(row=0, column=0, sticky="w")
-        ctk.CTkButton(
-            controls,
-            text="Save as Word", image=icon("save", 16, "#ffffff", "#ffffff"),
-            width=150, fg_color="#4f46e5", hover_color="#4338ca",
-            command=lambda: self.start_scan_to_word(dialog, language.get(), curved_pages.get()),
-        ).grid(row=0, column=1, sticky="e")
-
-    def start_scan_to_word(self, dialog, language_label, curved_pages=False):
-        if self.pdf_path is None:
-            dialog.destroy()
-            return
-
-        output_path = filedialog.asksaveasfilename(
-            title="Save scanned PDF as Word",
-            defaultextension=".docx",
-            initialfile=f"{self.pdf_path.stem}_scanned.docx",
-            filetypes=[("Word document", "*.docx")],
-        )
-        if not output_path:
-            return
-
-        language_codes = {
-            "Greek (Ελληνικά)": "el",
-            "English": "en",
-            "Chinese": "ch",
-        }
-        dialog.destroy()
-        self.scan_to_word_button.configure(state="disabled")
-        self.convert_button.configure(state="disabled")
-        self.status_label.configure(text="Preparing scanned PDF conversion...")
-        self.show_scan_progress()
-        self.cancel_scan_button.grid()
+    def start_scan_to_word(self, output_path, language, curved_pages=False):
         self.scan_to_word_events = queue.Queue()
         self.scan_to_word_cancel_requested.clear()
         worker = threading.Thread(
             target=self.run_scan_to_word_worker,
-            args=(self.pdf_path, Path(output_path), language_codes[language_label], curved_pages),
+            args=(self.pdf_path, output_path, language, curved_pages),
             daemon=True,
         )
         worker.start()
         self.scan_to_word_poll_job = self.after(100, self.process_scan_to_word_events)
+        self.show_working("Converting to Word", "Getting ready...", cancel=self.cancel_scan_to_word)
 
     def run_scan_to_word_worker(self, pdf_path, output_path, language, curved_pages=False):
         error_path = None
@@ -770,11 +394,10 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             )
 
     def cancel_scan_to_word(self):
-        if self.scan_to_word_process is None:
-            return
+        # The worker thread also checks this flag, in case the process is still starting.
         self.scan_to_word_cancel_requested.set()
         self.cancel_scan_button.configure(state="disabled", text="Cancelling...")
-        self.status_label.configure(text="Cancelling scanned PDF conversion...")
+        self.update_idletasks()
         with self.scan_to_word_process_lock:
             process = self.scan_to_word_process
         if process is not None:
@@ -788,33 +411,24 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             return
 
         if event_type == "progress":
-            self.status_label.configure(text=payload)
+            self.progress_label.configure(text=self.friendly_progress(payload))
             self.update_scan_progress(payload)
             self.scan_to_word_poll_job = self.after(150, self.process_scan_to_word_events)
             return
 
         self.scan_to_word_poll_job = None
-        self.scan_to_word_button.configure(state="normal" if self.pdf_path else "disabled")
-        self.convert_button.configure(state="normal" if self.pdf_path else "disabled")
-        self.cancel_scan_button.configure(state="normal", text="Cancel conversion")
-        self.cancel_scan_button.grid_remove()
         if event_type == "complete":
-            self.scan_progress.stop()
-            self.scan_progress.configure(mode="determinate")
-            self.scan_progress.set(1)
-            self.status_label.configure(text=f"Saved: {payload.name}")
-            self.after(750, self.hide_scan_progress)
-            messagebox.showinfo("Conversion complete", "The scanned PDF was saved as a Word document.")
+            self.show_saved(payload)
             return
 
-        self.hide_scan_progress()
-        self.status_label.configure(text="Scanned PDF conversion failed.")
-        messagebox.showerror("Scan PDF to Word", payload)
+        if not self.scan_to_word_cancel_requested.is_set():
+            messagebox.showerror("Convert to Word", payload)
+        self.show_screen("convert")
 
-    def show_scan_progress(self):
-        self.scan_progress.configure(mode="indeterminate")
-        self.scan_progress.grid()
-        self.scan_progress.start()
+    @staticmethod
+    def friendly_progress(status):
+        match = re.search(r"page (\d+) of (\d+)", status)
+        return f"Reading page {match[1]} of {match[2]}" if match else status
 
     def update_scan_progress(self, status):
         if status.startswith("Downloading "):
@@ -853,20 +467,9 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.scan_progress.configure(mode="determinate")
             self.scan_progress.set(0.95)
 
-    def hide_scan_progress(self):
-        self.scan_progress.stop()
-        self.scan_progress.grid_remove()
+    # Creating PDFs
 
-    def merge_pdf_files(self):
-        file_paths = filedialog.askopenfilenames(
-            title="Select PDFs to merge",
-            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
-        )
-
-        if not file_paths:
-            return
-
-        selected_paths = [Path(file_path) for file_path in file_paths]
+    def merge_pdf_files(self, selected_paths):
         if len(selected_paths) < 2:
             messagebox.showwarning("Select more PDFs", "Select at least two PDF files to merge.")
             return
@@ -891,10 +494,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             )
             return
 
-        self.merge_button.configure(state="disabled")
-        self.convert_button.configure(state="disabled")
-        self.status_label.configure(text="Merging PDF files...")
-        self.update_idletasks()
+        self.show_working("Merging PDFs")
 
         merged_document = fitz.open()
         try:
@@ -907,38 +507,21 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
             if merged_document.page_count == 0:
                 messagebox.showwarning("Empty merge", "No pages were found in the selected PDFs.")
-                self.status_label.configure(text="Merge cancelled.")
+                self.show_screen("files")
                 return
 
             merged_document.save(str(output_path), garbage=4, deflate=True)
         except Exception as exc:
             messagebox.showerror("Merge error", f"Could not merge the PDF files.\n\n{exc}")
-            self.status_label.configure(text="Merge failed.")
+            self.show_screen("files")
             return
         finally:
             merged_document.close()
-            self.merge_button.configure(state="normal")
-            self.convert_button.configure(state="normal" if self.pdf_path is not None else "disabled")
 
-        self.status_label.configure(text=f"Merged: {output_path.name}")
-        messagebox.showinfo("Merge complete", "The merged PDF was saved successfully.")
         self.load_pdf(output_path)
+        self.show_saved(output_path)
 
-    def convert_images_to_pdf(self):
-        image_paths = filedialog.askopenfilenames(
-            title="Select images",
-            filetypes=[
-                ("Image files", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"),
-                ("PNG files", "*.png"),
-                ("JPEG files", "*.jpg *.jpeg"),
-                ("All files", "*.*"),
-            ],
-        )
-
-        if not image_paths:
-            return
-
-        selected_paths = [Path(image_path) for image_path in image_paths]
+    def convert_images_to_pdf(self, selected_paths):
         output_path = filedialog.asksaveasfilename(
             title="Save PDF",
             defaultextension=".pdf",
@@ -950,9 +533,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             return
 
         output_path = Path(output_path)
-        self.images_to_pdf_button.configure(state="disabled")
-        self.status_label.configure(text="Converting images to PDF...")
-        self.update_idletasks()
+        self.show_working("Creating PDF")
 
         pdf_document = fitz.open()
         try:
@@ -964,15 +545,13 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             pdf_document.save(str(output_path), garbage=4, deflate=True)
         except Exception as exc:
             messagebox.showerror("Image conversion error", f"Could not create the PDF file.\n\n{exc}")
-            self.status_label.configure(text="Image conversion failed.")
+            self.show_screen("files")
             return
         finally:
             pdf_document.close()
-            self.images_to_pdf_button.configure(state="normal")
 
-        self.status_label.configure(text=f"Saved: {output_path.name}")
-        messagebox.showinfo("Conversion complete", "The image PDF was saved successfully.")
         self.load_pdf(output_path)
+        self.show_saved(output_path)
 
     def prepare_image_for_pdf(self, image_path):
         with Image.open(image_path) as image:
@@ -993,83 +572,18 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             image.save(image_buffer, format="PNG")
             return image_buffer.getvalue(), image.width, image.height
 
-    def show_split_pdf_dialog(self):
-        if self.pdf_document is None or self.pdf_path is None:
-            messagebox.showwarning("No PDF", "Open a PDF file first.")
-            return
+    # Extracting pages
 
-        total_pages = self.pdf_document.page_count
-        window = ctk.CTkToplevel(self)
-        window.title("Split PDF")
-        window.geometry("460x230")
-        window.minsize(420, 220)
-        window.transient(self)
-        window.grab_set()
-        window.grid_columnconfigure(0, weight=1)
-
-        title = ctk.CTkLabel(
-            window,
-            text="Select pages to split",
-            font=ctk.CTkFont(size=18, weight="bold"),
-            anchor="w",
-        )
-        title.grid(row=0, column=0, padx=18, pady=(18, 6), sticky="ew")
-
-        hint = ctk.CTkLabel(
-            window,
-            text=f"Total pages: {total_pages}. Example: 1, 3, 5-8",
-            text_color=("#667085", "#9aa4b2"),
-            anchor="w",
-        )
-        hint.grid(row=1, column=0, padx=18, pady=(0, 10), sticky="ew")
-
-        pages_entry = ctk.CTkEntry(
-            window,
-            placeholder_text="Pages or ranges",
-            height=38,
-        )
-        pages_entry.grid(row=2, column=0, padx=18, pady=(0, 14), sticky="ew")
-        pages_entry.focus_set()
-
-        actions = ctk.CTkFrame(window, fg_color="transparent")
-        actions.grid(row=3, column=0, padx=18, pady=(0, 18), sticky="ew")
-        actions.grid_columnconfigure(0, weight=1)
-
-        cancel_button = ctk.CTkButton(
-            actions,
-            text="Cancel", image=icon("close", 16, "#ffffff", "#ffffff"),
-            width=110,
-            fg_color=("#475467", "#475467"),
-            hover_color=("#344054", "#667085"),
-            command=window.destroy,
-        )
-        cancel_button.grid(row=0, column=1, padx=(8, 0), sticky="e")
-
-        split_button = ctk.CTkButton(
-            actions,
-            text="Split", image=icon("split", 16, "#ffffff", "#ffffff"),
-            width=110, fg_color="#4f46e5", hover_color="#4338ca",
-            command=lambda: self.split_pdf_pages(pages_entry.get(), window),
-        )
-        split_button.grid(row=0, column=2, padx=(8, 0), sticky="e")
-
-        window.bind("<Return>", lambda _event: self.split_pdf_pages(pages_entry.get(), window))
-        window.lift()
-
-    def split_pdf_pages(self, page_selection, dialog):
-        if self.pdf_document is None or self.pdf_path is None:
-            messagebox.showwarning("No PDF", "Open a PDF file first.")
-            return
-
+    def split_pdf_pages(self, page_selection):
         try:
             page_indices = self.parse_page_selection(page_selection, self.pdf_document.page_count)
         except ValueError as exc:
             messagebox.showwarning("Invalid pages", str(exc))
             return
 
-        initial_file = f"{self.pdf_path.stem}_split.pdf"
+        initial_file = f"{self.pdf_path.stem}_pages.pdf"
         output_path = filedialog.asksaveasfilename(
-            title="Save split PDF",
+            title="Save extracted pages",
             defaultextension=".pdf",
             initialfile=initial_file,
             filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
@@ -1080,12 +594,10 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         output_path = Path(output_path)
         if output_path.resolve() == self.pdf_path.resolve():
-            messagebox.showwarning("Invalid output", "Save the split PDF with a different name.")
+            messagebox.showwarning("Invalid output", "Save the extracted pages with a different name.")
             return
 
-        self.split_button.configure(state="disabled")
-        self.status_label.configure(text="Splitting PDF...")
-        self.update_idletasks()
+        self.show_working("Saving pages")
 
         split_document = fitz.open()
         try:
@@ -1098,17 +610,13 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
             split_document.save(str(output_path), garbage=4, deflate=True)
         except Exception as exc:
-            messagebox.showerror("Split error", f"Could not split the PDF file.\n\n{exc}")
-            self.status_label.configure(text="Split failed.")
+            messagebox.showerror("Extract error", f"Could not save the pages.\n\n{exc}")
+            self.show_screen("pages")
             return
         finally:
             split_document.close()
-            self.split_button.configure(state="normal")
 
-        dialog.destroy()
-        self.status_label.configure(text=f"Split: {output_path.name}")
-        messagebox.showinfo("Split complete", "The split PDF was saved successfully.")
-        self.load_pdf(output_path)
+        self.show_saved(output_path)
 
     def parse_page_selection(self, page_selection, total_pages):
         page_selection = page_selection.strip()
@@ -1153,63 +661,22 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         return selected_pages
 
-    def toggle_extract_mode(self):
-        if self.pdf_document is None:
-            messagebox.showwarning("No PDF", "Open a PDF file first.")
-            return
+    # Copying text
 
-        if self.extract_mode:
-            self.exit_extract_mode()
-            return
-
+    def enter_extract_mode(self):
+        self.set_tool(None)
         self.extract_mode = True
-        self.selection_start = None
-        self.selection_end = None
-        self.selection_page_index = None
-        self.selection_anchor_word_index = None
-        self.selected_word_indices = []
-        self.set_extract_button_active(True)
-        self.preview_canvas.configure(cursor="xterm")
-        self.status_label.configure(text="Drag across text to extract it.")
 
-    def exit_extract_mode(self, update_status=True):
+    def exit_extract_mode(self):
         self.extract_mode = False
-        self.selection_start = None
-        self.selection_end = None
-        self.selection_page_index = None
-        self.selection_anchor_word_index = None
-        self.selected_word_indices = []
+        self.set_tool("select")
 
-        if hasattr(self, "extract_button"):
-            self.set_extract_button_active(False)
-
-        if hasattr(self, "preview_canvas"):
-            self.preview_canvas.configure(cursor="")
-            self.preview_canvas.delete("selection")
-
-        if update_status:
-            self.status_label.configure(text="Ready")
-
-    def set_extract_button_active(self, active):
-        if active:
-            self.extract_button.configure(
-                text="Stop extracting text",
-                image=icon("close", 18, "#ffffff", "#ffffff"),
-                text_color="#ffffff",
-                fg_color=("#15803d", "#15803d"),
-                hover_color=("#166534", "#166534"),
-            )
-        else:
-            self.extract_button.configure(
-                text="Extract text",
-                image=icon("text"),
-                text_color=("#1e293b", "#f1f5f9"),
-                fg_color=("#f8fafc", "#202838"),
-                hover_color=("#eef2f6", "#303b4e"),
-            )
+    def selects_text(self):
+        """Copying and the markup tools both start by selecting words."""
+        return self.extract_mode or self.tool in MARKUP_NAMES
 
     def start_text_selection(self, event):
-        if not self.extract_mode or self.pdf_document is None:
+        if not self.selects_text() or self.pdf_document is None:
             return
 
         position = self.get_preview_image_position(event)
@@ -1227,7 +694,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.draw_text_selection_overlay()
 
     def update_text_selection(self, event):
-        if not self.extract_mode or self.selection_start is None:
+        if not self.selects_text() or self.selection_start is None:
             return
 
         position = self.get_preview_image_position(event, clamp=True)
@@ -1239,7 +706,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.draw_text_selection_overlay()
 
     def finish_text_selection(self, event):
-        if not self.extract_mode or self.selection_start is None:
+        if not self.selects_text() or self.selection_start is None:
             return
 
         position = self.get_preview_image_position(event, clamp=True)
@@ -1249,20 +716,29 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.draw_text_selection_overlay()
 
         if not self.selected_word_indices:
-            self.selection_start = None
-            self.selection_end = None
-            self.preview_canvas.delete("selection")
+            if not self.get_current_page_words(self.selection_page_index):
+                if self.extract_mode:
+                    self.copy_hint.configure(
+                        text="This page has no text to select. If it is a scan, use Convert to Word."
+                    )
+                else:
+                    messagebox.showinfo(
+                        "No text to mark", "This page has no text. Use the pen or a shape instead."
+                    )
+            self.clear_text_selection_state()
+            return
+
+        if not self.extract_mode:
+            self.mark_selected_words()
             return
 
         try:
             extracted_text = self.extract_text_from_selected_words()
         except Exception as exc:
             messagebox.showerror("Extract error", f"Could not extract text.\n\n{exc}")
-            self.status_label.configure(text="Text extraction failed.")
             return
 
-        self.status_label.configure(text="Text extracted.")
-        self.show_extracted_text_window(extracted_text)
+        self.set_extracted_text(extracted_text)
         self.clear_text_selection_state(clear_overlay=False)
 
     def get_preview_image_position(self, event, clamp=False):
@@ -1363,8 +839,8 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 layout["y"] + word_rect.y0,
                 layout["x"] + word_rect.x1,
                 layout["y"] + word_rect.y1,
-                fill="#2f80ed",
-                outline="#2f80ed",
+                fill="#F5B800",
+                outline="",
                 stipple="gray25",
                 tags=("selection",),
             )
@@ -1474,11 +950,13 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         page = self.pdf_document.load_page(page_index)
         scale_x = layout["width"] / page.rect.width
         scale_y = layout["height"] / page.rect.height
+        # Word positions ignore the page rotation, but the preview shows it.
+        rect = (fitz.Rect(word[:4]) * page.rotation_matrix).normalize()
         return fitz.Rect(
-            word[0] * scale_x,
-            word[1] * scale_y,
-            word[2] * scale_x,
-            word[3] * scale_y,
+            rect.x0 * scale_x,
+            rect.y0 * scale_y,
+            rect.x1 * scale_x,
+            rect.y1 * scale_y,
         )
 
     def extract_text_from_selected_words(self):
@@ -1553,62 +1031,6 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         return "\n".join(lines).strip()
 
-    def show_extracted_text_window(self, text):
-        window = ctk.CTkToplevel(self)
-        window.title("Extracted Text")
-        window.geometry("620x420")
-        window.minsize(420, 280)
-        window.transient(self)
-        window.protocol("WM_DELETE_WINDOW", lambda: self.close_extracted_text_window(window))
-        window.bind("<Escape>", lambda _event: self.close_extracted_text_window(window))
-        window.grid_columnconfigure(0, weight=1)
-        window.grid_rowconfigure(0, weight=1)
-
-        text_box = ctk.CTkTextbox(window, wrap="word")
-        text_box.grid(row=0, column=0, columnspan=3, padx=16, pady=(16, 10), sticky="nsew")
-        text_box.insert("1.0", text if text else "No text found in the selected area.")
-
-        copy_button = ctk.CTkButton(
-            window,
-            text="Copy", image=icon("copy", 16, "#ffffff", "#ffffff"),
-            width=110, fg_color="#4f46e5", hover_color="#4338ca",
-            command=lambda: self.copy_extracted_text(text_box.get("1.0", "end-1c")),
-        )
-        copy_button.grid(row=1, column=0, padx=(16, 8), pady=(0, 16), sticky="w")
-
-        save_button = ctk.CTkButton(
-            window,
-            text="Save TXT", image=icon("save", 16, "#ffffff", "#ffffff"),
-            width=110, fg_color="#4f46e5", hover_color="#4338ca",
-            command=lambda: self.save_extracted_text(text_box.get("1.0", "end-1c")),
-        )
-        save_button.grid(row=1, column=1, padx=8, pady=(0, 16), sticky="w")
-
-        close_button = ctk.CTkButton(
-            window,
-            text="Close", image=icon("close", 16, "#ffffff", "#ffffff"),
-            width=110,
-            fg_color=("#475467", "#475467"),
-            hover_color=("#344054", "#667085"),
-            command=lambda: self.close_extracted_text_window(window),
-        )
-        close_button.grid(row=1, column=2, padx=(8, 16), pady=(0, 16), sticky="e")
-        window.focus_force()
-        window.lift()
-
-    def close_extracted_text_window(self, window):
-        if not window.winfo_exists():
-            return
-
-        self.clear_text_selection_state(clear_overlay=True)
-
-        try:
-            window.grab_release()
-        except Exception:
-            pass
-
-        window.destroy()
-
     def clear_text_selection_state(self, clear_overlay=True):
         self.selection_start = None
         self.selection_end = None
@@ -1619,29 +1041,31 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if clear_overlay and hasattr(self, "preview_canvas"):
             self.preview_canvas.delete("selection")
 
-    def copy_extracted_text(self, text):
+    def copy_extracted_text(self):
         self.clipboard_clear()
-        self.clipboard_append(text)
-        self.status_label.configure(text="Extracted text copied.")
+        self.clipboard_append(self.copied_text.get("1.0", "end-1c"))
+        self.copy_button.configure(text="Copied")
 
-    def save_extracted_text(self, text):
-        if self.pdf_path is None:
-            initial_file = "extracted_text.txt"
-        else:
-            initial_file = f"{self.pdf_path.stem}_extracted_page_{self.current_page_index + 1}.txt"
-
+    def save_extracted_text(self):
+        text = self.copied_text.get("1.0", "end-1c")
+        if not text:
+            messagebox.showinfo("No text yet", "Drag across text on the page first.")
+            return
         output_path = filedialog.asksaveasfilename(
             title="Save extracted text",
             defaultextension=".txt",
-            initialfile=initial_file,
+            initialfile=f"{self.pdf_path.stem}.txt",
             filetypes=[("Text file", "*.txt"), ("All files", "*.*")],
         )
-
         if not output_path:
             return
 
-        Path(output_path).write_text(text, encoding="utf-8")
-        self.status_label.configure(text=f"Saved: {Path(output_path).name}")
+        try:
+            Path(output_path).write_text(text, encoding="utf-8")
+        except OSError as exc:
+            messagebox.showerror("Could not save the text", str(exc))
+            return
+        self.show_saved(output_path)
 
     def high_accuracy_conversion_settings(self):
         return {
@@ -1871,6 +1295,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         )
 
     def render_current_page(self):
+        self.finish_text()
         if self.pdf_document is None:
             return
 
@@ -1901,8 +1326,22 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 justify="center",
             )
 
+        self.draw_selected_item()
         self.update_current_page_from_scroll()
         self.update_zoom_controls()
+
+    def refresh_page(self, page_index):
+        """Redraw one page after an edit, without rendering the whole document."""
+        layout = self.layout_for_page(page_index)
+        page_image = self.render_page_image(
+            self.pdf_document.load_page(page_index), self.preview_scale
+        )
+        if layout is None or page_image.size != (layout["width"], layout["height"]):
+            self.render_current_page()
+            return
+        photo_image = ImageTk.PhotoImage(page_image)
+        self.preview_canvas.itemconfigure(layout["image_item"], image=photo_image)
+        self.preview_images[page_index] = photo_image
 
     def render_document_pages(self):
         self.preview_canvas.delete("all")
@@ -1918,11 +1357,18 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if canvas_width <= 100:
             canvas_width = 760
 
+        # 100% shows a whole page with a margin around it.
+        margin = 24
+        canvas_height = self.preview_canvas.winfo_height()
         max_page_width = max(page.rect.width for page in self.pdf_document)
-        available_width = max(canvas_width - 2, 240)
-        self.preview_scale = min(available_width / max_page_width, 2.0) * self.zoom
+        max_page_height = max(page.rect.height for page in self.pdf_document)
+        self.preview_scale = min(
+            max(canvas_width - 2 * margin, 240) / max_page_width,
+            max(canvas_height - 2 * margin, 320) / max_page_height,
+            2.0,
+        ) * self.zoom
 
-        y = 0
+        y = margin
         max_rendered_width = 0
         page_gap = 14
 
@@ -1933,7 +1379,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.preview_images.append(photo_image)
 
             x = max((canvas_width - page_image.width) // 2, 0)
-            self.preview_canvas.create_image(x, y, image=photo_image, anchor="nw")
+            image_item = self.preview_canvas.create_image(x, y, image=photo_image, anchor="nw")
             self.preview_canvas.create_rectangle(
                 x,
                 y,
@@ -1945,6 +1391,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.page_layouts.append(
                 {
                     "page_index": page_index,
+                    "image_item": image_item,
                     "x": x,
                     "y": y,
                     "width": page_image.width,
@@ -1954,7 +1401,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             max_rendered_width = max(max_rendered_width, x + page_image.width)
             y += page_image.height + page_gap
 
-        scroll_height = max(y - page_gap, self.preview_canvas.winfo_height())
+        scroll_height = max(y - page_gap + margin, self.preview_canvas.winfo_height())
         self.preview_canvas.configure(scrollregion=(0, 0, max_rendered_width, scroll_height))
 
     def render_page_image(self, page, scale):
@@ -2023,7 +1470,6 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def schedule_preview_rerender(self, _event=None):
         if self.pdf_document is None:
-            self.center_preview_placeholder()
             return
 
         if self.resize_job is not None:
@@ -2034,22 +1480,6 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
     def rerender_after_resize(self):
         self.resize_job = None
         self.render_current_page()
-
-    def center_preview_placeholder(self):
-        if not hasattr(self, "preview_canvas"):
-            return
-
-        canvas_width = max(self.preview_canvas.winfo_width(), 1)
-        canvas_height = max(self.preview_canvas.winfo_height(), 1)
-        center_x = self.preview_canvas.canvasx(canvas_width / 2)
-        center_y = self.preview_canvas.canvasy(canvas_height / 2)
-        self.preview_canvas.coords("placeholder_icon", center_x, center_y - 56)
-        self.preview_canvas.coords("placeholder_title", center_x, center_y + 1)
-        self.preview_canvas.coords("placeholder", center_x, center_y + 32)
-
-    def on_preview_canvas_configure(self, _event=None):
-        if self.pdf_document is None:
-            self.center_preview_placeholder()
 
     def on_canvas_scroll(self, first, last):
         self.page_scrollbar.set(first, last)
@@ -2063,7 +1493,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.update_current_page_from_scroll()
 
     def on_mouse_wheel(self, event):
-        if self.pdf_document is None:
+        if self.pdf_document is None or not str(event.widget).startswith(str(self.preview_frame)):
             return
 
         if event.state & 0x0004:
@@ -2099,8 +1529,6 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def update_current_page_from_scroll(self):
         if self.pdf_document is None or not self.page_layouts:
-            self.page_number_label.configure(text="Preview")
-            self.page_label.configure(text="PDF preview")
             return
 
         viewport_top = self.preview_canvas.canvasy(0)
@@ -2113,7 +1541,6 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         current_page = self.current_page_index + 1
         total_pages = self.pdf_document.page_count
         self.page_number_label.configure(text=f"Page {current_page} of {total_pages}")
-        self.page_label.configure(text=f"{total_pages} page{'s' if total_pages != 1 else ''}")
 
     def zoom_in(self):
         self.set_zoom(self.zoom + 0.1)
@@ -2134,18 +1561,9 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
     def update_zoom_controls(self):
         self.zoom_label.configure(text=f"{round(self.zoom * 100)}%")
 
-        if self.pdf_document is None:
-            self.set_zoom_controls_state("disabled")
-            return
-
         self.zoom_out_button.configure(state="normal" if self.zoom > 0.5 else "disabled")
         self.zoom_in_button.configure(state="normal" if self.zoom < 2.5 else "disabled")
         self.zoom_reset_button.configure(state="normal")
-
-    def set_zoom_controls_state(self, state):
-        self.zoom_out_button.configure(state=state)
-        self.zoom_in_button.configure(state=state)
-        self.zoom_reset_button.configure(state=state)
 
     def destroy(self):
         # Do not leave a GPU-backed OCR process running after the UI closes.
@@ -2164,10 +1582,6 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if self.resize_job is not None:
             self.after_cancel(self.resize_job)
             self.resize_job = None
-
-        if self.tools_scroll_update_job is not None:
-            self.after_cancel(self.tools_scroll_update_job)
-            self.tools_scroll_update_job = None
 
         if self.pdf_document is not None:
             self.pdf_document.close()

@@ -93,6 +93,8 @@ def draw_icon(name, color):
     elif name == "close":
         line((6, 6), (18, 18))
         line((18, 6), (6, 18))
+    elif name == "check":
+        line((5, 12.5), (10, 17.5), (19, 7))
     elif name == "copy":
         box(8, 8, 21, 21)
         line((5, 16), (3, 16), (3, 3), (16, 3), (16, 5))
@@ -100,6 +102,57 @@ def draw_icon(name, color):
         line((12, 3), (12, 15))
         line((7, 10), (12, 15), (17, 10))
         line((4, 16), (4, 21), (20, 21), (20, 16))
+    elif name == "select":
+        line((6, 3), (6, 18), (10, 14.5), (13, 21), (15.5, 20), (12.5, 13.5), (18, 13), (6, 3))
+    elif name == "highlight":
+        line((8, 12), (15, 4), (20, 8.5), (13, 16), (8, 12))
+        line((8, 12), (7, 17), (13, 16))
+        line((3, 21), (21, 21))
+    elif name == "underline":
+        line((7, 3), (7, 11))
+        line((17, 3), (17, 11))
+        draw.arc((6 * scale, 5 * scale, 18 * scale, 17 * scale), 0, 180, fill=color,
+                 width=2 * scale)
+        line((5, 21), (19, 21))
+    elif name == "strikeout":
+        line((6, 5), (18, 5))
+        line((12, 5), (12, 20))
+        line((3, 12), (21, 12))
+    elif name == "pen":
+        line((4, 20), (5, 15), (16, 4), (20, 8), (9, 19), (4, 20))
+        line((13, 7), (17, 11))
+    elif name == "line":
+        line((4, 20), (20, 4))
+    elif name == "arrow":
+        line((4, 20), (20, 4))
+        line((11, 4), (20, 4), (20, 13))
+    elif name == "rectangle":
+        box(3, 5, 21, 19, 1)
+    elif name == "ellipse":
+        circle(2, 5, 22, 19)
+    elif name in {"undo", "redo"}:
+        image_line = [(8, 4), (3, 9), (8, 14)]
+        tail = [(3, 9), (15, 9)]
+        mirror = name == "redo"
+        for points in (image_line, tail, [(15, 19), (9, 19)]):
+            line(*((24 - x if mirror else x, y) for x, y in points))
+        bend = (4, 8, 14, 20) if mirror else (10, 8, 20, 20)
+        draw.arc(tuple(value * scale for value in bend), *((90, 270) if mirror else (270, 90)),
+                 fill=color, width=2 * scale)
+    elif name == "rotate":
+        draw.arc((4 * scale, 4 * scale, 20 * scale, 20 * scale), 0, 300, fill=color,
+                 width=2 * scale)
+        line((16, 1), (16, 6.5), (10.5, 6.5))
+    elif name == "delete":
+        line((4, 6), (20, 6))
+        line((9, 6), (9, 3), (15, 3), (15, 6))
+        line((6, 6), (7, 21), (17, 21), (18, 6))
+        line((10, 10), (10, 17))
+        line((14, 10), (14, 17))
+    elif name == "delete_page":
+        document()
+        line((9, 12), (15, 18))
+        line((15, 12), (9, 18))
     else:
         raise ValueError(f"Unknown icon: {name}")
     return image
