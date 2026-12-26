@@ -1,5 +1,4 @@
-﻿#version 0.1.2
-from io import BytesIO
+﻿from io import BytesIO
 import json
 from pathlib import Path
 import queue
@@ -21,6 +20,8 @@ from pdf2docx import Converter
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 from word_to_pdf import convert_word_to_pdf
+from ui_icons import draw_icon, icon
+from version import __version__
 
 
 class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
@@ -28,11 +29,11 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         super().__init__()
         self.TkdndVersion = TkinterDnD._require(self)
 
-        self.title("PDF Editor")
+        self.title(f"PDF Studio {__version__}")
         self.geometry("1240x780")
         self.minsize(980, 640)
         self.after(0, self.open_maximized)
-        self.configure(fg_color=("#f5f7fb", "#0d1117"))
+        self.configure(fg_color=("#f4f6fa", "#10141e"))
 
         self.pdf_document = None
         self.pdf_path = None
@@ -76,9 +77,9 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         sidebar = ctk.CTkFrame(
             self,
-            width=304,
+            width=292,
             corner_radius=0,
-            fg_color=("#f8fafc", "#111827"),
+            fg_color=("#ffffff", "#171d2a"),
             border_width=0,
         )
         sidebar.grid(row=0, column=0, sticky="nsw")
@@ -87,61 +88,57 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         sidebar.grid_rowconfigure(4, weight=1)
 
         brand = ctk.CTkFrame(sidebar, fg_color="transparent")
-        brand.grid(row=0, column=0, padx=24, pady=(24, 20), sticky="ew")
+        brand.grid(row=0, column=0, padx=20, pady=(20, 16), sticky="ew")
         brand.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(
-            brand, text="P", width=44, height=44, corner_radius=12,
-            fg_color=("#2563eb", "#3b82f6"), text_color="#ffffff",
-            font=ctk.CTkFont(size=22, weight="bold"),
-        ).grid(row=0, column=0, rowspan=2, padx=(0, 12))
+            brand, text="", image=icon("pdf", 23, "#ffffff", "#ffffff"),
+            width=42, height=42, corner_radius=12, fg_color="#4f46e5",
+        ).grid(row=0, column=0, padx=(0, 10))
         ctk.CTkLabel(
             brand, text="PDF Studio", anchor="w",
-            font=ctk.CTkFont(size=21, weight="bold"),
-        ).grid(row=0, column=1, sticky="sw")
-        ctk.CTkLabel(
-            brand, text="DOCUMENT WORKSPACE", anchor="w",
-            font=ctk.CTkFont(size=10, weight="bold"),
-            text_color=("#64748b", "#94a3b8"),
-        ).grid(row=1, column=1, sticky="nw")
+            font=ctk.CTkFont(family="Segoe UI", size=22, weight="bold"),
+            text_color=("#172033", "#f1f5f9"),
+        ).grid(row=0, column=1, sticky="w")
 
         self.open_button = ctk.CTkButton(
-            sidebar, text="＋   Open document", height=52, corner_radius=11,
+            sidebar, text="Open PDF", image=icon("folder", 20, "#ffffff", "#ffffff"),
+            compound="left", height=46, corner_radius=10,
             font=ctk.CTkFont(size=15, weight="bold"),
-            fg_color=("#2563eb", "#2563eb"), hover_color=("#1d4ed8", "#3b82f6"),
+            fg_color=("#4f46e5", "#4f46e5"), hover_color=("#4338ca", "#6366f1"),
             command=self.open_pdf,
         )
-        self.open_button.grid(row=1, column=0, padx=24, pady=(0, 20), sticky="ew")
+        self.open_button.grid(row=1, column=0, padx=20, pady=(0, 14), sticky="ew")
 
         document_card = ctk.CTkFrame(
-            sidebar, corner_radius=12, fg_color=("#ffffff", "#1e293b"),
-            border_width=2, border_color=("#bfdbfe", "#334e72"),
+            sidebar, corner_radius=12, fg_color=("#f8fafc", "#202838"),
+            border_width=1, border_color=("#e6eaf0", "#303b4e"),
         )
-        document_card.grid(row=2, column=0, padx=24, pady=(0, 22), sticky="ew")
+        document_card.grid(row=2, column=0, padx=20, pady=(0, 16), sticky="ew")
         document_card.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            document_card, text="CURRENT DOCUMENT", anchor="w",
+            document_card, text=" Document", image=icon("document", 16), compound="left", anchor="w",
             font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=("#2563eb", "#60a5fa"),
+            text_color=("#64748b", "#a5b4fc"),
         ).grid(row=0, column=0, padx=15, pady=(13, 6), sticky="ew")
         self.file_label = ctk.CTkLabel(
             document_card, text="No document open", anchor="w", justify="left",
-            wraplength=220, font=ctk.CTkFont(size=14, weight="bold"),
+            wraplength=200, font=ctk.CTkFont(size=14, weight="bold"),
             text_color=("#0f172a", "#ffffff"),
         )
         self.file_label.grid(row=1, column=0, padx=15, sticky="ew")
         self.page_label = ctk.CTkLabel(
-            document_card, text="Drop a PDF into the workspace", anchor="w",
+            document_card, text="PDF preview", anchor="w",
             text_color=("#475569", "#cbd5e1"), font=ctk.CTkFont(size=12),
         )
         self.page_label.grid(row=2, column=0, padx=15, pady=(4, 13), sticky="ew")
 
         ctk.CTkLabel(
-            sidebar, text="TOOLS", anchor="w", font=ctk.CTkFont(size=12, weight="bold"),
+            sidebar, text="Tools", anchor="w", font=ctk.CTkFont(size=12, weight="bold"),
             text_color=("#334155", "#e2e8f0"),
         ).grid(row=3, column=0, padx=26, pady=(0, 9), sticky="ew")
 
         tools = ctk.CTkScrollableFrame(
-            sidebar, fg_color=("#f1f5f9", "#172033"), corner_radius=12,
+            sidebar, fg_color="transparent", corner_radius=0,
             scrollbar_button_color=("#cbd5e1", "#334155"),
             scrollbar_button_hover_color=("#94a3b8", "#475569"),
         )
@@ -149,48 +146,45 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         tools.grid(row=4, column=0, padx=(16, 10), pady=0, sticky="nsew")
         tools.grid_columnconfigure(0, weight=1)
 
-        def section(row, title):
-            ctk.CTkLabel(
-                tools, text=f"  {title}", height=28, corner_radius=7, anchor="w",
-                font=ctk.CTkFont(size=11, weight="bold"),
-                fg_color=("#e2e8f0", "#263348"),
-                text_color=("#475569", "#cbd5e1"),
-            ).grid(row=row, column=0, padx=6, pady=(14 if row else 6, 6), sticky="ew")
-
-        def action(row, text, command, enabled=True, primary=False):
+        def action(parent, row, text, icon_name, command, enabled=True, primary=False):
             button = ctk.CTkButton(
-                tools, text=f"  {text}", height=46, corner_radius=9, anchor="w",
-                font=ctk.CTkFont(size=14, weight="bold"),
-                fg_color=(("#dbeafe", "#1d4f7a") if primary else ("#ffffff", "#243044")),
-                hover_color=(("#bfdbfe", "#256296") if primary else ("#e2e8f0", "#334155")),
-                text_color=(("#1d4ed8", "#dbeafe") if primary else ("#1e293b", "#f1f5f9")),
+                parent, text=text, height=42, corner_radius=9, anchor="w",
+                image=icon(icon_name, 18, "#4338ca", "#c7d2fe") if primary else icon(icon_name),
+                compound="left",
+                font=ctk.CTkFont(size=13, weight="bold"),
+                fg_color=(("#eef2ff", "#2c3155") if primary else ("#f8fafc", "#202838")),
+                hover_color=(("#e0e7ff", "#383e70") if primary else ("#eef2f6", "#303b4e")),
+                text_color=(("#4338ca", "#c7d2fe") if primary else ("#1e293b", "#f1f5f9")),
                 text_color_disabled=("#94a3b8", "#64748b"),
                 border_width=1,
-                border_color=(("#93c5fd", "#3b82f6") if primary else ("#d8e0e9", "#35445b")),
+                border_color=(("#dbe2ff", "#3e4779") if primary else ("#e6eaf0", "#303b4e")),
                 command=command, state="normal" if enabled else "disabled",
             )
-            button.grid(row=row, column=0, padx=6, pady=4, sticky="ew")
+            button.grid(row=row, column=0, padx=6, pady=3, sticky="ew")
             return button
 
-        section(0, "CONVERT")
-        self.convert_button = action(1, "▣   PDF to Word", self.convert_pdf_to_word, False, True)
-        self.scan_to_word_button = action(2, "◎   Scanned PDF to Word", self.show_scan_to_word_dialog, False)
-        self.word_to_pdf_button = action(3, "W   Word to PDF", self.choose_word_to_pdf)
-        self.images_to_pdf_button = action(4, "▧   Images to PDF", self.convert_images_to_pdf)
-        section(5, "ORGANIZE")
-        self.merge_button = action(6, "⊕   Merge PDF files", self.merge_pdf_files)
-        self.split_button = action(7, "✂   Split PDF", self.show_split_pdf_dialog, False)
-        section(8, "CONTENT")
-        self.extract_button = action(9, "T   Extract text", self.toggle_extract_mode, False)
+        self.convert_button = action(tools, 0, "PDF to Word", "word", self.convert_pdf_to_word, False, True)
+        self.scan_to_word_button = action(tools, 1, "Scan to Word (OCR)", "scan", self.show_scan_to_word_dialog, False)
+
+        create_tools = self.build_expandable_section(tools, 2, "Create PDF", "create")
+        self.word_to_pdf_button = action(create_tools, 0, "Word to PDF", "pdf", self.choose_word_to_pdf)
+        self.images_to_pdf_button = action(create_tools, 1, "Images to PDF", "image", self.convert_images_to_pdf)
+
+        organize_tools = self.build_expandable_section(tools, 3, "Organize & extract", "organize")
+        self.merge_button = action(organize_tools, 0, "Merge PDF files", "merge", self.merge_pdf_files)
+        self.split_button = action(organize_tools, 1, "Split PDF", "split", self.show_split_pdf_dialog, False)
+        self.extract_button = action(organize_tools, 2, "Extract text", "text", self.toggle_extract_mode, False)
 
         self.scan_progress = ctk.CTkProgressBar(
             sidebar, mode="indeterminate", height=5, corner_radius=3,
+            progress_color="#6366f1",
         )
         self.scan_progress.grid(row=6, column=0, padx=22, pady=(8, 4), sticky="ew")
         self.scan_progress.grid_remove()
 
         self.cancel_scan_button = ctk.CTkButton(
-            sidebar, text="Cancel conversion", height=34, corner_radius=8,
+            sidebar, text="Cancel conversion", image=icon("close", 16, "#ffffff", "#ffffff"),
+            height=36, corner_radius=8,
             fg_color=("#dc2626", "#b91c1c"), hover_color=("#b91c1c", "#dc2626"),
             command=self.cancel_scan_to_word,
         )
@@ -198,25 +192,27 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.cancel_scan_button.grid_remove()
 
         footer = ctk.CTkFrame(
-            sidebar, corner_radius=10, fg_color=("#ffffff", "#1e293b"),
-            border_width=1, border_color=("#e2e8f0", "#334155"),
+            sidebar, corner_radius=10, fg_color=("#f8fafc", "#202838"),
+            border_width=1, border_color=("#e6eaf0", "#303b4e"),
         )
         footer.grid(row=8, column=0, padx=24, pady=(12, 18), sticky="sew")
         footer.grid_columnconfigure(0, weight=1)
         self.status_label = ctk.CTkLabel(
-            footer, text="●  Ready", text_color=("#15803d", "#4ade80"),
-            anchor="w", justify="left", wraplength=230,
+            footer, text="Ready", text_color=("#475569", "#cbd5e1"),
+            anchor="w", justify="left", wraplength=200,
             font=ctk.CTkFont(size=12, weight="bold"),
         )
         self.status_label.grid(row=0, column=0, padx=12, pady=(10, 8), sticky="ew")
+        settings = self.build_expandable_section(footer, 1, "Appearance", "appearance")
         self.theme_selector = ctk.CTkSegmentedButton(
-            footer, values=["System", "Light", "Dark"], height=30,
+            settings, values=["System", "Light", "Dark"], height=30,
+            selected_color="#4f46e5", selected_hover_color="#4338ca",
             font=ctk.CTkFont(size=11), command=self.change_theme,
         )
-        self.theme_selector.grid(row=1, column=0, padx=10, pady=(0, 10), sticky="ew")
+        self.theme_selector.grid(row=0, column=0, padx=6, pady=(4, 8), sticky="ew")
         self.theme_selector.set("System")
 
-        preview_area = ctk.CTkFrame(self, fg_color=("#f5f7fb", "#0d1117"), corner_radius=0)
+        preview_area = ctk.CTkFrame(self, fg_color=("#f4f6fa", "#10141e"), corner_radius=0)
         preview_area.grid(row=0, column=1, padx=0, pady=0, sticky="nsew")
         preview_area.grid_columnconfigure(0, weight=1)
         preview_area.grid_rowconfigure(1, weight=1)
@@ -227,26 +223,28 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self.page_number_label = ctk.CTkLabel(
             top_bar,
-            text="Workspace",
-            font=ctk.CTkFont(size=18, weight="bold"),
+            text="Preview",
+            font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
             text_color=("#1e293b", "#f1f5f9"),
             anchor="w",
         )
         self.page_number_label.grid(row=0, column=0, sticky="w")
 
-        zoom_controls = ctk.CTkFrame(top_bar, fg_color="transparent")
+        zoom_controls = ctk.CTkFrame(top_bar, fg_color=("#ffffff", "#202838"),
+                                     corner_radius=10, border_width=1,
+                                     border_color=("#e6eaf0", "#303b4e"))
         zoom_controls.grid(row=0, column=1, sticky="e")
         zoom_controls.grid_columnconfigure((0, 1, 2), weight=0)
 
         self.zoom_out_button = ctk.CTkButton(
             zoom_controls,
-            text="−", width=36, height=34, corner_radius=8,
-            fg_color=("#ffffff", "#202733"), text_color=("#334155", "#e2e8f0"),
+            text="", image=icon("zoom_out", 19), width=38, height=36, corner_radius=8,
+            fg_color="transparent", text_color=("#334155", "#e2e8f0"),
             hover_color=("#e2e8f0", "#2a3442"),
             command=self.zoom_out,
             state="disabled",
         )
-        self.zoom_out_button.grid(row=0, column=0, padx=(0, 6))
+        self.zoom_out_button.grid(row=0, column=0, padx=(4, 2), pady=4)
 
         self.zoom_label = ctk.CTkLabel(
             zoom_controls,
@@ -258,9 +256,9 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self.zoom_in_button = ctk.CTkButton(
             zoom_controls,
-            text="+",
-            width=36, height=34, corner_radius=8,
-            fg_color=("#ffffff", "#202733"), text_color=("#334155", "#e2e8f0"),
+            text="", image=icon("zoom_in", 19),
+            width=38, height=36, corner_radius=8,
+            fg_color="transparent", text_color=("#334155", "#e2e8f0"),
             hover_color=("#e2e8f0", "#2a3442"),
             command=self.zoom_in,
             state="disabled",
@@ -269,17 +267,17 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self.zoom_reset_button = ctk.CTkButton(
             zoom_controls,
-            text="Fit", width=48, height=34, corner_radius=8,
-            fg_color=("#ffffff", "#202733"), text_color=("#334155", "#e2e8f0"),
+            text="Fit", image=icon("fit", 18), width=68, height=36, corner_radius=8,
+            fg_color="transparent", text_color=("#334155", "#e2e8f0"),
             hover_color=("#e2e8f0", "#2a3442"),
             command=self.reset_zoom,
             state="disabled",
         )
-        self.zoom_reset_button.grid(row=0, column=3, padx=(6, 0))
+        self.zoom_reset_button.grid(row=0, column=3, padx=(4, 4), pady=4)
 
         self.preview_frame = ctk.CTkFrame(
             preview_area,
-            fg_color=("#e8edf4", "#111821"), corner_radius=14,
+            fg_color=("#e9edf4", "#141b28"), corner_radius=14,
             border_width=1, border_color=("#dbe2ea", "#263241"),
         )
         self.preview_frame.grid(row=1, column=0, padx=(30, 10), pady=(0, 24), sticky="nsew")
@@ -294,14 +292,22 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             highlightthickness=0,
         )
         self.preview_canvas.grid(row=0, column=0, sticky="nsew")
+        self.preview_placeholder_icon = ImageTk.PhotoImage(
+            draw_icon("document", "#818cf8").resize((64, 64), Image.Resampling.LANCZOS)
+        )
+        self.preview_canvas.create_image(0, 0, image=self.preview_placeholder_icon,
+                                         tags=("placeholder_icon",))
         self.preview_canvas.create_text(
-            0,
-            0,
-            text="Drop a PDF here\n\n—or—\n\nChoose Open document",
-            fill="#64748b", font=("Segoe UI", 16, "bold"),
-            justify="center",
+            0, 0, text="Open a PDF to get started",
+            fill="#334155", font=("Segoe UI", 18, "bold"),
+            tags=("placeholder_title",),
+        )
+        self.preview_canvas.create_text(
+            0, 0, text="Drag a PDF here or use Open PDF (Ctrl+O)",
+            fill="#64748b", font=("Segoe UI", 12),
             tags=("placeholder",),
         )
+        self.update_placeholder_colors()
         self.after(0, self.center_preview_placeholder)
         self.preview_canvas.bind("<ButtonPress-1>", self.start_text_selection)
         self.preview_canvas.bind("<B1-Motion>", self.update_text_selection)
@@ -318,6 +324,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         )
         self.page_scrollbar.grid(row=1, column=1, padx=(0, 20), pady=(12, 36), sticky="ns")
         self.page_scrollbar.set(0, 1)
+        self.page_scrollbar.grid_remove()
         self.preview_canvas.configure(yscrollcommand=self.on_canvas_scroll)
 
         self.bind("<MouseWheel>", self.on_mouse_wheel)
@@ -325,7 +332,37 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.bind("<Control-plus>", lambda _event: self.zoom_in())
         self.bind("<Control-minus>", lambda _event: self.zoom_out())
         self.bind("<Configure>", self.schedule_tools_scrollbar_update, add="+")
-        self.after_idle(self.update_tools_scrollbar_visibility)
+        self.schedule_tools_scrollbar_update()
+
+    def build_expandable_section(self, parent, row, title, icon_name):
+        """Keep secondary controls available without occupying space until opened."""
+        section = ctk.CTkFrame(parent, fg_color="transparent")
+        section.grid(row=row, column=0, padx=6, pady=(8, 2), sticky="ew")
+        section.grid_columnconfigure(0, weight=1)
+
+        content = ctk.CTkFrame(section, fg_color="transparent")
+        content.grid_columnconfigure(0, weight=1)
+        content.grid(row=1, column=0, sticky="ew")
+        content.grid_remove()
+
+        def toggle():
+            if content.winfo_manager():
+                content.grid_remove()
+                disclosure.configure(text=f"{title}  \u203a")
+            else:
+                content.grid()
+                disclosure.configure(text=f"{title}  \u2304")
+            self.schedule_tools_scrollbar_update()
+
+        disclosure = ctk.CTkButton(
+            section, text=f"{title}  \u203a", image=icon(icon_name),
+            compound="left", anchor="w", height=38,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            fg_color="transparent", hover_color=("#e2e8f0", "#334155"),
+            text_color=("#334155", "#e2e8f0"), command=toggle,
+        )
+        disclosure.grid(row=0, column=0, sticky="ew")
+        return content
 
     def schedule_tools_scrollbar_update(self, _event=None):
         if self.tools_scroll_update_job is not None:
@@ -352,7 +389,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             scrollbar.grid_remove()
 
     def preview_background_color(self):
-        return "#111821" if ctk.get_appearance_mode() == "Dark" else "#e8edf4"
+        return "#141b28" if ctk.get_appearance_mode() == "Dark" else "#e9edf4"
 
     def enable_drag_and_drop(self):
         for widget in (self, self.preview_frame, self.preview_canvas):
@@ -363,8 +400,12 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         ctk.set_appearance_mode(theme)
         if hasattr(self, "preview_canvas"):
             self.preview_canvas.configure(bg=self.preview_background_color())
-            placeholder_color = "#94a3b8" if ctk.get_appearance_mode() == "Dark" else "#64748b"
-            self.preview_canvas.itemconfigure("placeholder", fill=placeholder_color)
+            self.update_placeholder_colors()
+
+    def update_placeholder_colors(self):
+        dark = ctk.get_appearance_mode() == "Dark"
+        self.preview_canvas.itemconfigure("placeholder_title", fill="#e2e8f0" if dark else "#334155")
+        self.preview_canvas.itemconfigure("placeholder", fill="#94a3b8" if dark else "#64748b")
 
     def on_file_drop(self, event):
         file_paths = self.tk.splitlist(event.data)
@@ -476,6 +517,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.exit_extract_mode(update_status=False)
         self.zoom = 1.0
         self.set_zoom_controls_state("normal")
+        self.page_scrollbar.grid()
         self.render_current_page()
 
     def convert_pdf_to_word(self):
@@ -529,7 +571,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         dialog = ctk.CTkToplevel(self)
         dialog.title("Scan PDF to Word")
-        dialog.geometry("430x255")
+        dialog.geometry("430x300")
         dialog.resizable(False, False)
         dialog.transient(self)
         dialog.grab_set()
@@ -555,14 +597,21 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             dialog,
             values=["Greek (Ελληνικά)", "English", "Chinese"],
             variable=language,
-        ).grid(row=2, column=0, padx=24, pady=(0, 20), sticky="ew")
+        ).grid(row=2, column=0, padx=24, pady=(0, 14), sticky="ew")
+
+        curved_pages = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            dialog,
+            text="Photographed or curved pages (slower)",
+            variable=curved_pages,
+        ).grid(row=3, column=0, padx=24, pady=(0, 20), sticky="w")
 
         controls = ctk.CTkFrame(dialog, fg_color="transparent")
-        controls.grid(row=3, column=0, padx=24, pady=(0, 22), sticky="ew")
+        controls.grid(row=4, column=0, padx=24, pady=(0, 22), sticky="ew")
         controls.grid_columnconfigure(0, weight=1)
         ctk.CTkButton(
             controls,
-            text="Cancel",
+            text="Cancel", image=icon("close", 16, "#ffffff", "#ffffff"),
             width=110,
             fg_color=("#475467", "#475467"),
             hover_color=("#344054", "#667085"),
@@ -570,12 +619,12 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         ).grid(row=0, column=0, sticky="w")
         ctk.CTkButton(
             controls,
-            text="Save as Word",
-            width=130,
-            command=lambda: self.start_scan_to_word(dialog, language.get()),
+            text="Save as Word", image=icon("save", 16, "#ffffff", "#ffffff"),
+            width=150, fg_color="#4f46e5", hover_color="#4338ca",
+            command=lambda: self.start_scan_to_word(dialog, language.get(), curved_pages.get()),
         ).grid(row=0, column=1, sticky="e")
 
-    def start_scan_to_word(self, dialog, language_label):
+    def start_scan_to_word(self, dialog, language_label, curved_pages=False):
         if self.pdf_path is None:
             dialog.destroy()
             return
@@ -604,13 +653,13 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.scan_to_word_cancel_requested.clear()
         worker = threading.Thread(
             target=self.run_scan_to_word_worker,
-            args=(self.pdf_path, Path(output_path), language_codes[language_label]),
+            args=(self.pdf_path, Path(output_path), language_codes[language_label], curved_pages),
             daemon=True,
         )
         worker.start()
         self.scan_to_word_poll_job = self.after(100, self.process_scan_to_word_events)
 
-    def run_scan_to_word_worker(self, pdf_path, output_path, language):
+    def run_scan_to_word_worker(self, pdf_path, output_path, language, curved_pages=False):
         error_path = None
         status_path = None
         try:
@@ -629,6 +678,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
                     language,
                     str(error_path),
                     str(status_path),
+                    *(["--unwarp"] if curved_pages else []),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -987,7 +1037,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         cancel_button = ctk.CTkButton(
             actions,
-            text="Cancel",
+            text="Cancel", image=icon("close", 16, "#ffffff", "#ffffff"),
             width=110,
             fg_color=("#475467", "#475467"),
             hover_color=("#344054", "#667085"),
@@ -997,8 +1047,8 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         split_button = ctk.CTkButton(
             actions,
-            text="Split",
-            width=110,
+            text="Split", image=icon("split", 16, "#ffffff", "#ffffff"),
+            width=110, fg_color="#4f46e5", hover_color="#4338ca",
             command=lambda: self.split_pdf_pages(pages_entry.get(), window),
         )
         split_button.grid(row=0, column=2, padx=(8, 0), sticky="e")
@@ -1138,20 +1188,24 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.preview_canvas.delete("selection")
 
         if update_status:
-            self.status_label.configure(text="")
+            self.status_label.configure(text="Ready")
 
     def set_extract_button_active(self, active):
         if active:
             self.extract_button.configure(
-                text="Cancel Extract",
-                fg_color=("#16a34a", "#22c55e"),
-                hover_color=("#15803d", "#16a34a"),
+                text="Stop extracting text",
+                image=icon("close", 18, "#ffffff", "#ffffff"),
+                text_color="#ffffff",
+                fg_color=("#15803d", "#15803d"),
+                hover_color=("#166534", "#166534"),
             )
         else:
             self.extract_button.configure(
-                text="Extract Text",
-                fg_color=("#475467", "#475467"),
-                hover_color=("#344054", "#667085"),
+                text="Extract text",
+                image=icon("text"),
+                text_color=("#1e293b", "#f1f5f9"),
+                fg_color=("#f8fafc", "#202838"),
+                hover_color=("#eef2f6", "#303b4e"),
             )
 
     def start_text_selection(self, event):
@@ -1516,23 +1570,23 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         copy_button = ctk.CTkButton(
             window,
-            text="Copy",
-            width=110,
+            text="Copy", image=icon("copy", 16, "#ffffff", "#ffffff"),
+            width=110, fg_color="#4f46e5", hover_color="#4338ca",
             command=lambda: self.copy_extracted_text(text_box.get("1.0", "end-1c")),
         )
         copy_button.grid(row=1, column=0, padx=(16, 8), pady=(0, 16), sticky="w")
 
         save_button = ctk.CTkButton(
             window,
-            text="Save TXT",
-            width=110,
+            text="Save TXT", image=icon("save", 16, "#ffffff", "#ffffff"),
+            width=110, fg_color="#4f46e5", hover_color="#4338ca",
             command=lambda: self.save_extracted_text(text_box.get("1.0", "end-1c")),
         )
         save_button.grid(row=1, column=1, padx=8, pady=(0, 16), sticky="w")
 
         close_button = ctk.CTkButton(
             window,
-            text="Close",
+            text="Close", image=icon("close", 16, "#ffffff", "#ffffff"),
             width=110,
             fg_color=("#475467", "#475467"),
             hover_color=("#344054", "#667085"),
@@ -1989,7 +2043,9 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         canvas_height = max(self.preview_canvas.winfo_height(), 1)
         center_x = self.preview_canvas.canvasx(canvas_width / 2)
         center_y = self.preview_canvas.canvasy(canvas_height / 2)
-        self.preview_canvas.coords("placeholder", center_x, center_y)
+        self.preview_canvas.coords("placeholder_icon", center_x, center_y - 56)
+        self.preview_canvas.coords("placeholder_title", center_x, center_y + 1)
+        self.preview_canvas.coords("placeholder", center_x, center_y + 32)
 
     def on_preview_canvas_configure(self, _event=None):
         if self.pdf_document is None:
@@ -2043,8 +2099,8 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def update_current_page_from_scroll(self):
         if self.pdf_document is None or not self.page_layouts:
-            self.page_number_label.configure(text="Workspace")
-            self.page_label.configure(text="Drop a PDF into the workspace")
+            self.page_number_label.configure(text="Preview")
+            self.page_label.configure(text="PDF preview")
             return
 
         viewport_top = self.preview_canvas.canvasy(0)
@@ -2057,7 +2113,7 @@ class PDFEditorApp(ctk.CTk, TkinterDnD.DnDWrapper):
         current_page = self.current_page_index + 1
         total_pages = self.pdf_document.page_count
         self.page_number_label.configure(text=f"Page {current_page} of {total_pages}")
-        self.page_label.configure(text=f"{total_pages} page{'s' if total_pages != 1 else ''}  •  Viewing {current_page}")
+        self.page_label.configure(text=f"{total_pages} page{'s' if total_pages != 1 else ''}")
 
     def zoom_in(self):
         self.set_zoom(self.zoom + 0.1)

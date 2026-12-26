@@ -6,7 +6,7 @@ python-docx
 pdf2docx
 Pillow
 tkinterdnd2
-paddleocr
+paddleocr==3.7.0
 paddlex[ocr]==3.7.2
 paddlepaddle-gpu==3.3.0
 numpy>=1.24,<2.4

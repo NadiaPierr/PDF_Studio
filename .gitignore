@@ -39,6 +39,14 @@ pip-wheel-metadata/
 *.prof
 backup/
 
+# Documents left in the project root (scans, samples, conversions) may be private
+/*.pdf
+/*.doc
+/*.docx
+
+# Personal Claude Code settings
+.claude/settings.local.json
+
 # Temporary files created by Microsoft Office
 ~$*.doc
 ~$*.docx
