@@ -1,5 +1,6 @@
 """Tests for the edits behind the toolbar, checked on real PDF documents."""
 
+from itertools import combinations
 from pathlib import Path
 import sys
 
@@ -131,6 +132,18 @@ def test_markup_covers_the_text(rotation, kind):
     assert not (fitz.Rect(colored_box(edits, is_red)) & expected).is_empty
 
 
+@pytest.mark.parametrize("rotation", ROTATIONS)
+def test_only_the_marked_part_of_two_lines_reacts(rotation):
+    edits = make_edits(rotation)
+    matrix = edits.document[0].rotation_matrix
+    end_of_first, start_of_second = fitz.Rect(200, 100, 300, 120), fitz.Rect(50, 120, 100, 140)
+    xref = edits.add_markup(0, "highlight", [end_of_first, start_of_second], RED)
+    for x, y in ((250, 110), (75, 130)):
+        assert edits.item_at(0, *(fitz.Point(x, y) * matrix))["xref"] == xref
+    for x, y in ((100, 108), (250, 132)):
+        assert edits.item_at(0, *(fitz.Point(x, y) * matrix)) is None
+
+
 def test_restyle_changes_colour_and_width():
     edits = make_edits()
     xref = edits.add_shape(0, "rectangle", (100, 100), (200, 200), RED, 1)
@@ -158,8 +171,8 @@ def test_undo_and_redo_track_unsaved_changes(tmp_path):
     edits = make_edits(pages=2)
     assert not edits.has_changes and not edits.can_undo
     edits.add_shape(0, "line", (10, 10), (90, 90), RED, 1)
-    edits.rotate_page(0)
-    edits.delete_page(1)
+    edits.rotate_pages([0])
+    edits.delete_pages([1])
     assert edits.document.page_count == 1
 
     edits.save(tmp_path / "saved.pdf")
@@ -172,8 +185,56 @@ def test_undo_and_redo_track_unsaved_changes(tmp_path):
     assert edits.document[0].rotation == 0 and edits.items(0) == []
     assert edits.redo() == 0
     assert len(edits.items(0)) == 1
-    edits.rotate_page(1)
+    edits.rotate_pages([1])
     assert not edits.can_redo
+
+
+@pytest.mark.parametrize(
+    ("page", "gap", "order", "position"),
+    [
+        (0, 3, "2314", 2),
+        (0, 4, "2341", 3),
+        (3, 0, "4123", 0),
+        (2, 1, "1324", 1),
+        (1, 3, "1324", 2),
+    ],
+)
+def test_pages_can_be_reordered(page, gap, order, position):
+    def numbers():
+        return "".join(page.get_text().split()[1] for page in edits.document)
+
+    edits = make_edits(pages=4)
+    assert edits.move_pages([page], gap) == [position]
+    assert numbers() == order
+    edits.undo()
+    assert numbers() == "1234"
+
+
+def test_groups_of_pages_move_together():
+    edits = make_edits(pages=6)
+    for size in range(1, 7):
+        for pages in combinations(range(6), size):
+            for gap in range(7):
+                rest = [page for page in range(6) if page not in pages]
+                left = [page for page in rest if page < gap]
+                expected = [*left, *pages, *rest[len(left):]]
+                places = edits.move_pages(pages, gap)
+                order = [int(page.get_text().split()[1]) - 1 for page in edits.document]
+                assert order == expected, (pages, gap)
+                assert [order[place] for place in places] == list(pages)
+                edits.undo()
+
+
+def test_several_pages_are_one_undo_step():
+    edits = make_edits(pages=5)
+    edits.rotate_pages([0, 2, 4])
+    assert [page.rotation for page in edits.document] == [90, 0, 90, 0, 90]
+    edits.delete_pages([4, 1, 2])
+    assert [page.get_text().split()[1] for page in edits.document] == ["1", "4"]
+    edits.undo()
+    assert edits.document.page_count == 5
+    edits.undo()
+    assert not edits.can_undo and not any(page.rotation for page in edits.document)
 
 
 def test_a_failed_edit_leaves_the_document_unchanged():
@@ -199,3 +260,45 @@ def test_saving_over_the_opened_file_keeps_edits_editable(tmp_path):
     reopened = PdfEdits(path.read_bytes())
     [item] = reopened.items(0)
     assert reopened.text_of(0, item["xref"])[0] == "Σημείωση"
+
+
+def protected_pdf(password, permissions=-4):
+    with fitz.open() as document:
+        document.new_page().insert_text((60, 80), "Secret text")
+        return document.tobytes(
+            encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=password, owner_pw="owner",
+            permissions=permissions,
+        )
+
+
+def test_protection_survives_editing_undo_and_saving(tmp_path):
+    path = tmp_path / "protected.pdf"
+    edits = PdfEdits(protected_pdf("κωδικός"), "κωδικός")
+    for _ in range(3):
+        edits.add_shape(0, "rectangle", (100, 100), (200, 200), RED, 2)
+    edits.undo()
+    edits.redo()
+    edits.undo()
+    edits.save(path)
+
+    with fitz.open(path) as saved:
+        assert saved.needs_pass and not saved.authenticate("wrong")
+        assert saved.authenticate("owner")
+        assert saved.authenticate("κωδικός")
+        assert saved[0].get_text().strip() == "Secret text"
+        assert len(list(saved[0].annots())) == 2
+
+
+def test_restrictions_without_a_password_are_kept(tmp_path):
+    path = tmp_path / "restricted.pdf"
+    edits = PdfEdits(protected_pdf("", permissions=fitz.PDF_PERM_PRINT))
+    edits.rotate_pages([0])
+    edits.save(path)
+    with fitz.open(path) as saved:
+        assert not saved.needs_pass and saved.metadata["encryption"]
+        assert not saved.permissions & fitz.PDF_PERM_MODIFY
+
+
+def test_wrong_password_is_refused():
+    with pytest.raises(ValueError):
+        PdfEdits(protected_pdf("right"), "wrong")

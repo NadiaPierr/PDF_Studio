@@ -16,11 +16,15 @@ import tempfile
 import fitz
 from PIL import Image, ImageOps
 
+import form_fields
+import text_layer
+
 
 MARKUP_KINDS = {"Highlight", "Underline", "StrikeOut", "Squiggly"}
 BOX_KINDS = {"Square", "Circle"}
 MOVABLE_KINDS = BOX_KINDS | {"FreeText", "Stamp", "Ink", "Line"}
 RESIZABLE_KINDS = BOX_KINDS | {"Stamp"}
+SIGNATURE_BOX = (150, 60)  # Largest width and height of a new signature, in points.
 
 MAX_UNDO_STEPS = 50
 MAX_UNDO_BYTES = 400 * 1024 * 1024
@@ -40,13 +44,21 @@ class PdfEdits:
     replaced when saving.
     """
 
-    def __init__(self, data):
-        self.document = fitz.open(stream=data, filetype="pdf")
+    def __init__(self, data, password=""):
+        self.password = password
+        self.document = self.open_snapshot(data)
         self.snapshots = [data]
         # The page each snapshot changed, or None when it changed several.
         self.changed_pages = [None]
         self.position = 0
         self.saved = data
+
+    def open_snapshot(self, data):
+        document = fitz.open(stream=data, filetype="pdf")
+        if document.needs_pass and not document.authenticate(self.password):
+            document.close()
+            raise ValueError("The password is not correct.")
+        return document
 
     # History
 
@@ -73,7 +85,7 @@ class PdfEdits:
         return self.changed_pages[self.position]
 
     def restore(self, position):
-        document = fitz.open(stream=self.snapshots[position], filetype="pdf")
+        document = self.open_snapshot(self.snapshots[position])
         self.document.close()
         self.document = document
         self.position = position
@@ -83,7 +95,8 @@ class PdfEdits:
         """Record one undoable step, or put the document back if it fails."""
         try:
             yield
-            data = self.document.tobytes()
+            # The default would strip the protection of a protected PDF.
+            data = self.document.tobytes(encryption=fitz.PDF_ENCRYPT_KEEP)
         except Exception:
             self.restore(self.position)
             raise
@@ -101,8 +114,8 @@ class PdfEdits:
         path = Path(path)
         snapshot = self.snapshots[self.position]
         # Clean-up renumbers objects, so it is done on a copy.
-        with fitz.open(stream=snapshot, filetype="pdf") as copy:
-            data = copy.tobytes(garbage=3, deflate=True)
+        with self.open_snapshot(snapshot) as copy:
+            data = copy.tobytes(garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP)
         handle, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
         try:
             with os.fdopen(handle, "wb") as file:
@@ -133,13 +146,26 @@ class PdfEdits:
 
     def item_at(self, page_index, x, y, tolerance=3):
         """Return the smallest annotation at a position, so none gets covered up."""
+        point = fitz.Point(x, y)
+        margin = (-tolerance, -tolerance, tolerance, tolerance)
         found = [
             item for item in self.items(page_index)
-            if (item["rect"] + (-tolerance, -tolerance, tolerance, tolerance)).contains(
-                fitz.Point(x, y)
+            if (item["rect"] + margin).contains(point) and (
+                item["kind"] not in MARKUP_KINDS
+                # The box around several marked lines also covers text that is not marked.
+                or any(area.contains(point) for area in self._marked_areas(page_index, item))
             )
         ]
         return min(found, key=lambda item: item["rect"].get_area(), default=None)
+
+    def _marked_areas(self, page_index, item):
+        page = self.document[page_index]
+        corners = page.load_annot(item["xref"]).vertices or []
+        areas = []
+        for start in range(0, len(corners) - 3, 4):
+            area = fitz.Rect(fitz.Quad(corners[start:start + 4]).rect)
+            areas.append((area * page.rotation_matrix).normalize())
+        return areas or [item["rect"]]
 
     def text_of(self, page_index, xref):
         """Return the text, size and colour of a text box."""
@@ -278,13 +304,40 @@ class PdfEdits:
         scale = min(view.width / 2 / image.width, view.height / 2 / image.height, 0.75)
         width, height = image.width * scale, image.height * scale
         left, top = (view.width - width) / 2, (view.height - height) / 2
+        return self._add_picture(
+            page_index, image, fitz.Rect(left, top, left + width, top + height)
+        )
 
+    def add_text_layer(self, pages):
+        """Put invisible text on scanned pages: {page index: lines of (word, corners)}."""
+        with self.step():
+            font = text_layer.add_font(self.document)
+            for page_index, lines in pages.items():
+                with self.upright(page_index) as (page, _rotation, matrix):
+                    text_layer.write_lines(page, lines, matrix, font)
+
+    def signature_rect(self, page_index, size, center):
+        """Return where a signature goes: about 5 cm wide and completely on the page."""
+        view = self.document[page_index].rect
+        scale = min(
+            SIGNATURE_BOX[0] / size[0], SIGNATURE_BOX[1] / size[1],
+            view.width / size[0], view.height / size[1],
+        )
+        width, height = size[0] * scale, size[1] * scale
+        left = min(max(center[0] - width / 2, 0), view.width - width)
+        top = min(max(center[1] - height / 2, 0), view.height - height)
+        return fitz.Rect(left, top, left + width, top + height)
+
+    def add_signature(self, page_index, image, center):
+        rect = self.signature_rect(page_index, image.size, center)
+        return self._add_picture(page_index, image, rect)
+
+    def _add_picture(self, page_index, image, rect):
         with self.step(page_index), self.upright(page_index) as (page, rotation, matrix):
             buffer = BytesIO()
             # Turned against the page, the picture looks upright to the reader.
             image.rotate(rotation, expand=True).save(buffer, format="PNG")
-            box = fitz.Rect(left, top, left + width, top + height) * matrix
-            return page.add_stamp_annot(box.normalize(), stamp=buffer.getvalue()).xref
+            return page.add_stamp_annot((rect * matrix).normalize(), stamp=buffer.getvalue()).xref
 
     # Changing annotations. Each returns the xref, which can be a new one.
 
@@ -358,13 +411,40 @@ class PdfEdits:
             page = self.document[page_index]
             page.delete_annot(page.load_annot(xref))
 
+    # Form fields
+
+    def fields(self, page_index):
+        """Describe the form fields of a page that can be filled in."""
+        return form_fields.page_fields(self.document, page_index)
+
+    def fill_field(self, page_index, field, value):
+        with self.step(None if field["shared"] else page_index):
+            form_fields.fill(self.document, page_index, field["xref"], value)
+
     # Pages
 
-    def rotate_page(self, page_index):
+    def rotate_pages(self, pages):
         with self.step():
-            page = self.document[page_index]
-            page.set_rotation((page.rotation + 90) % 360)
+            for page_index in pages:
+                page = self.document[page_index]
+                page.set_rotation((page.rotation + 90) % 360)
 
-    def delete_page(self, page_index):
+    def move_pages(self, pages, gap):
+        """Bring pages together in a gap, 0 being before the first. Return their new places."""
+        pages = sorted(set(pages))
+        before = [page for page in pages if page < gap]
+        after = [page for page in pages if page >= gap]
+        # In this order, no move changes the number of a page that still has to move.
+        moves = [(page, gap - done) for done, page in enumerate(reversed(before))]
+        moves += [(page, gap + done) for done, page in enumerate(after)]
         with self.step():
-            self.document.delete_page(page_index)
+            count = self.document.page_count
+            for page, target in moves:
+                if target not in (page, page + 1):
+                    self.document.move_page(page, target if target < count else -1)
+        first = gap - len(before)
+        return list(range(first, first + len(pages)))
+
+    def delete_pages(self, pages):
+        with self.step():
+            self.document.delete_pages(sorted(set(pages)))

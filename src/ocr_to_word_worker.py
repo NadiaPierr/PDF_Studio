@@ -981,6 +981,10 @@ def convert(pdf_path, output_path, language, status_path, unwarp=False):
     with acquire_conversion_lock():
         document = Document()
         with fitz.open(pdf_path) as pdf_document:
+            if pdf_document.needs_pass and not pdf_document.authenticate(
+                os.environ.get("PDF_STUDIO_PASSWORD", "")
+            ):
+                raise ValueError("The password of the PDF is not correct.")
             native_text_pages = [
                 page_has_usable_text_layer(pdf_document.load_page(page_index))
                 for page_index in range(pdf_document.page_count)

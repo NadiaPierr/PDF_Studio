@@ -121,6 +121,10 @@ def draw_icon(name, color):
     elif name == "pen":
         line((4, 20), (5, 15), (16, 4), (20, 8), (9, 19), (4, 20))
         line((13, 7), (17, 11))
+    elif name == "signature":
+        line((3, 15), (8, 5), (10, 5), (9, 12), (7, 17), (12, 11), (13, 15), (16, 12), (17, 15),
+             (21, 13))
+        line((3, 21), (21, 21))
     elif name == "line":
         line((4, 20), (20, 4))
     elif name == "arrow":
@@ -149,6 +153,23 @@ def draw_icon(name, color):
         line((6, 6), (7, 21), (17, 21), (18, 6))
         line((10, 10), (10, 17))
         line((14, 10), (14, 17))
+    elif name == "panel":
+        box(3, 4, 21, 20)
+        line((14.5, 4), (14.5, 20))
+    elif name == "thumbnails":
+        box(3, 4, 21, 20)
+        line((9.5, 4), (9.5, 20))
+    elif name == "search":
+        circle(3, 3, 16, 16)
+        line((15, 15), (21, 21))
+    elif name == "print":
+        line((7, 9), (7, 3), (17, 3), (17, 9))
+        line((7, 17), (3, 17), (3, 9), (21, 9), (21, 17), (17, 17))
+        box(7, 14, 17, 21, 1)
+    elif name == "up":
+        line((5, 15), (12, 8), (19, 15))
+    elif name == "down":
+        line((5, 9), (12, 16), (19, 9))
     elif name == "delete_page":
         document()
         line((9, 12), (15, 18))
@@ -158,7 +179,7 @@ def draw_icon(name, color):
     return image
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=128)
 def icon(name, size=18, light="#475569", dark="#cbd5e1"):
     """Return an image that follows CustomTkinter's appearance mode and scaling."""
     return ctk.CTkImage(light_image=draw_icon(name, light), dark_image=draw_icon(name, dark),

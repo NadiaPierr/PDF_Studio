@@ -1,3 +1,4 @@
+import ctypes
 from io import BytesIO
 import json
 from pathlib import Path
@@ -21,12 +22,23 @@ from pdf2docx import Converter
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 from tkinterdnd2 import TkinterDnD
 from pdf_edits import PdfEdits
-from ui_toolbar import MARKUP_NAMES
+from ocr_runtime import (
+    WORKER, bundled_path, ocr_command, ocr_environment, without_private_libraries,
+)
+from settings import Settings
+from ui_forms import FIELD_COLOR
+from ui_password import ask_password
+from ui_print import PrintTool
+from ui_search import tint
+from ui_searchable import SearchableTool
+from ui_signature import SignatureTool
+from ui_toolbar import MARKUP_NAMES, text_line_rects
 from word_to_pdf import convert_word_to_pdf
 from ui_shell import DESK, LANGUAGES, WorkspaceUI
 from version import __version__
 
 
+SELECTION_COLOR = (168, 205, 255)
 PDF_SUFFIXES = {".pdf"}
 WORD_SUFFIXES = {".doc", ".docx"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
@@ -37,24 +49,66 @@ FILE_PATTERNS = {
 }
 
 
-class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
-    def __init__(self):
+def page_pixel_size(page, scale):
+    """Return the size ``render_page_image`` will give a page, without rendering it."""
+    box = (page.rect * fitz.Matrix(scale, scale)).irect
+    return max(box.width, 1), max(box.height, 1)
+
+
+def pages_near_view(layouts, top, bottom, reach):
+    """Return the pages within *reach* of the view, the nearest ones first."""
+    found = []
+    for layout in layouts:
+        distance = max(top - layout["y"] - layout["height"], layout["y"] - bottom, 0)
+        if distance <= reach:
+            found.append((distance, layout["page_index"]))
+    return [page_index for _distance, page_index in sorted(found)]
+
+
+def on_screen(x, y, width):
+    """Return whether a window's title bar would be reachable on the current screens."""
+    try:
+        metric = ctypes.windll.user32.GetSystemMetrics
+        left, top, total_width, total_height = (metric(number) for number in (76, 77, 78, 79))
+    except AttributeError:
+        return False
+    return (
+        x + width > left + 120 and x < left + total_width - 120
+        and top - 10 <= y < top + total_height - 80
+    )
+
+
+def confirm_unprotected(result):
+    """Warn that a file made from a protected PDF opens without a password."""
+    return messagebox.askokcancel(
+        "Protection will be lost",
+        f"The original PDF is protected with a password. {result} will not be, so anyone "
+        "who has it can open it.\n\nContinue?",
+        icon="warning",
+    )
+
+
+class PDFEditorApp(SearchableTool, SignatureTool, PrintTool, WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
+    def __init__(self, settings=None):
         super().__init__()
         self.TkdndVersion = TkinterDnD._require(self)
 
         self.title(f"PDF Studio {__version__}")
-        self.geometry("1240x780")
+        self.set_window_icon(self)
+        self.settings = settings or Settings()
         self.minsize(980, 640)
-        self.after(0, self.open_maximized)
+        self.restore_window()
         self.configure(fg_color=DESK)
 
         self.edits = None
         self.pdf_document = None
         self.pdf_path = None
         self.current_page_index = 0
+        self.pinned_page = None
         self.preview_image = None
         self.preview_base_image = None
-        self.preview_images = []
+        self.preview_images = {}  # Rendered pages by index; the rest are blank sheets.
+        self.preview_job = None
         self.page_layouts = []
         self.preview_scale = 1.0
         self.zoom = 1.0
@@ -65,13 +119,17 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         self.selection_page_index = None
         self.selection_anchor_word_index = None
         self.selected_word_indices = []
+        self.selection_picture = None
+        self.drawn_selection = None  # (page index, word indices)
+        self.word_cache = {}
+        self.word_matrices = {}
         self.scan_to_word_events = None
         self.scan_to_word_process = None
         self.scan_to_word_process_lock = threading.Lock()
         self.scan_to_word_cancel_requested = threading.Event()
         self.scan_to_word_poll_job = None
 
-        ctk.set_appearance_mode("System")
+        ctk.set_appearance_mode(self.settings["theme"])
         ctk.set_default_color_theme("blue")
 
         self._build_ui()
@@ -82,6 +140,34 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
             self.state("zoomed")
         except Exception:
             self.attributes("-fullscreen", True)
+
+    @staticmethod
+    def set_window_icon(window):
+        try:
+            window.iconbitmap(str(bundled_path("app_icon.ico")))
+        except tk.TclError:
+            pass
+
+    def restore_window(self):
+        """Open where the window was last, if that place is still on a screen."""
+        self.geometry("1240x780")
+        if self.settings["window"]:
+            width, height, x, y = self.settings["window"]
+            place = f"{max(width, 980)}x{max(height, 640)}"
+            if on_screen(x, y, width):
+                place += f"+{x}+{y}"
+            self.geometry(place)
+        if self.settings["maximized"]:
+            self.after(0, self.open_maximized)
+
+    def remember_window(self):
+        state = self.state()
+        if state == "zoomed":
+            self.settings.update(maximized=True)
+        elif state == "normal":
+            place = [int(part) for part in re.findall(r"-?\d+", self.geometry())]
+            if len(place) == 4:
+                self.settings.update(maximized=False, window=place)
 
     def close_window(self):
         if self.resolve_unsaved_changes():
@@ -172,7 +258,12 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
 
     def load_pdf(self, file_path):
         try:
-            edits = PdfEdits(Path(file_path).read_bytes())
+            data = Path(file_path).read_bytes()
+            with fitz.open(stream=data, filetype="pdf") as document:
+                password = self.find_password(document, Path(file_path))
+            if password is None:
+                return
+            edits = PdfEdits(data, password)
         except Exception as exc:
             messagebox.showerror("Error", f"Could not open the PDF file.\n\n{exc}")
             return
@@ -191,6 +282,21 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         # The page is fitted to the preview, so its final size must be known.
         self.update_idletasks()
         self.render_current_page()
+        self.settings.add_recent(self.pdf_path)
+
+    def find_password(self, document, path):
+        """Return the password that opens a document, "" if none, or None if cancelled."""
+        if not document.needs_pass:
+            return ""
+        if self.edits is not None and path == self.pdf_path:
+            if document.authenticate(self.edits.password):
+                return self.edits.password
+        wrong = False
+        while True:
+            password = ask_password(self, path.name, wrong)
+            if password is None or document.authenticate(password):
+                return password
+            wrong = True
 
     def close_pdf(self):
         self.finish_text(keep=False)
@@ -201,11 +307,17 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         self.pdf_document = None
         self.pdf_path = None
         self.current_page_index = 0
+        self.pinned_page = None
         self.zoom = 1.0
         self.preview_base_image = None
-        self.preview_images = []
+        self.preview_images = {}
         self.page_layouts = []
         self.preview_canvas.delete("all")
+        self.clear_thumbnails()
+        self.forget_search()
+        self.drawn_selection = None
+        self.clear_text_selection_state()
+        self.forget_words()
 
     # PDF to Word
 
@@ -222,13 +334,19 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         )
         if not has_page_image:
             return False
-        characters = sum(character.isalnum() for character in page.get_text("text"))
+        # Notes added in the application lie on the scan but do not make it readable.
+        notes = "".join(
+            note.info["content"] for note in page.annots(types=[fitz.PDF_ANNOT_FREE_TEXT])
+        )
+        characters = sum(map(str.isalnum, page.get_text("text"))) - sum(map(str.isalnum, notes))
         has_ocr_layer = any("glyphless" in str(font[3]).lower() for font in page.get_fonts())
         return characters < 40 or has_ocr_layer
 
     def convert_document(self):
         # The converters read the file on disk.
         if not self.resolve_unsaved_changes("Otherwise the Word file will not include them."):
+            return
+        if self.pdf_document.needs_pass and not confirm_unprotected("The Word file"):
             return
         output_path = filedialog.asksaveasfilename(
             title="Save Word file",
@@ -240,7 +358,7 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
             return
         if self.ocr_enabled.get():
             self.start_scan_to_word(
-                Path(output_path), LANGUAGES[self.ocr_language.get()], self.ocr_curved.get()
+                Path(output_path), self.chosen_language(), self.ocr_curved.get()
             )
         else:
             self.convert_pdf_to_word(output_path)
@@ -252,7 +370,7 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
 
         converter = None
         try:
-            converter = Converter(str(self.pdf_path))
+            converter = Converter(str(self.pdf_path), password=self.edits.password)
             converter.convert(
                 output_path,
                 start=0,
@@ -272,18 +390,40 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         self.show_saved(output_path)
 
     def start_scan_to_word(self, output_path, language, curved_pages=False):
+        def finish(path):
+            if path:
+                self.show_saved(path)
+
+        self.watch_ocr(
+            "Convert to Word", "Converting to Word", "convert", finish,
+            threading.Thread(
+                target=self.run_scan_to_word_worker,
+                args=(self.pdf_path, output_path, language, curved_pages, self.edits.password),
+                daemon=True,
+            ),
+        )
+
+    def watch_ocr(self, name, title, screen, finish, worker):
+        """Run an OCR thread and show its progress.
+
+        *finish* gets the path of the result, or None after an error or Cancel, when
+        *screen* is shown again.
+        """
+        self.ocr_task = name, screen, finish
         self.scan_to_word_events = queue.Queue()
         self.scan_to_word_cancel_requested.clear()
-        worker = threading.Thread(
-            target=self.run_scan_to_word_worker,
-            args=(self.pdf_path, output_path, language, curved_pages),
-            daemon=True,
-        )
         worker.start()
         self.scan_to_word_poll_job = self.after(100, self.process_scan_to_word_events)
-        self.show_working("Converting to Word", "Getting ready...", cancel=self.cancel_scan_to_word)
+        self.show_working(title, "Getting ready...", cancel=self.cancel_scan_to_word)
 
-    def run_scan_to_word_worker(self, pdf_path, output_path, language, curved_pages=False):
+    def run_scan_to_word_worker(
+        self, pdf_path, output_path, language, curved_pages=False, password=""
+    ):
+        flags = ["--unwarp"] if curved_pages else []
+        self.run_ocr_worker(WORKER, pdf_path, output_path, language, flags, password)
+
+    def run_ocr_worker(self, script, pdf_path, output_path, language, extra, password):
+        """Run an OCR script to its end, passing its progress on as events."""
         error_path = None
         status_path = None
         try:
@@ -292,25 +432,29 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
             with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as status_file:
                 status_path = Path(status_file.name)
 
-            worker_path = Path(__file__).with_name("ocr_to_word_worker.py")
-            process = subprocess.Popen(
-                [
-                    sys.executable,
-                    str(worker_path),
-                    str(pdf_path),
-                    str(output_path),
-                    language,
-                    str(error_path),
-                    str(status_path),
-                    *(["--unwarp"] if curved_pages else []),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=(
-                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                ),
-            )
+            command = ocr_command(script)
+            if command is None:
+                raise RuntimeError("Reading scanned pages is not set up on this computer.")
+            with without_private_libraries():
+                process = subprocess.Popen(
+                    [
+                        *command,
+                        str(pdf_path),
+                        str(output_path),
+                        language,
+                        str(error_path),
+                        str(status_path),
+                        *extra,
+                    ],
+                    # Not an argument: command lines are visible to other programs.
+                    env=ocr_environment(PDF_STUDIO_PASSWORD=password),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=(
+                        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    ),
+                )
             with self.scan_to_word_process_lock:
                 self.scan_to_word_process = process
             status_offset = 0
@@ -351,7 +495,7 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
                 error = self.read_scan_worker_error(error_path)
                 raise RuntimeError(error or "The OCR worker stopped unexpectedly.")
             if not output_path.is_file() or output_path.stat().st_size == 0:
-                raise RuntimeError("The OCR worker finished without creating a Word document.")
+                raise RuntimeError("The OCR worker finished without a result.")
             self.scan_to_word_events.put(("complete", output_path))
         except Exception as exc:
             self.scan_to_word_events.put(("error", str(exc)))
@@ -417,13 +561,15 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
             return
 
         self.scan_to_word_poll_job = None
+        name, screen, finish = self.ocr_task
         if event_type == "complete":
-            self.show_saved(payload)
+            finish(payload)
             return
 
+        finish(None)
         if not self.scan_to_word_cancel_requested.is_set():
-            messagebox.showerror("Convert to Word", payload)
-        self.show_screen("convert")
+            messagebox.showerror(name, payload)
+        self.show_screen(screen)
 
     @staticmethod
     def friendly_progress(status):
@@ -497,9 +643,15 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         self.show_working("Merging PDFs")
 
         merged_document = fitz.open()
+        protected = False
         try:
             for selected_path in selected_paths:
                 with fitz.open(str(selected_path)) as source_document:
+                    if source_document.needs_pass:
+                        if self.find_password(source_document, selected_path) is None:
+                            self.show_screen("files")
+                            return
+                        protected = True
                     if source_document.page_count == 0:
                         continue
 
@@ -507,6 +659,10 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
 
             if merged_document.page_count == 0:
                 messagebox.showwarning("Empty merge", "No pages were found in the selected PDFs.")
+                self.show_screen("files")
+                return
+
+            if protected and not confirm_unprotected("The merged PDF"):
                 self.show_screen("files")
                 return
 
@@ -579,6 +735,9 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
             page_indices = self.parse_page_selection(page_selection, self.pdf_document.page_count)
         except ValueError as exc:
             messagebox.showwarning("Invalid pages", str(exc))
+            return
+
+        if self.pdf_document.needs_pass and not confirm_unprotected("The new PDF"):
             return
 
         initial_file = f"{self.pdf_path.stem}_pages.pdf"
@@ -672,8 +831,10 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         self.set_tool("select")
 
     def selects_text(self):
-        """Copying and the markup tools both start by selecting words."""
-        return self.extract_mode or self.tool in MARKUP_NAMES
+        """Copying, the markup tools and dragging over text all select words."""
+        return self.extract_mode or self.tool in MARKUP_NAMES or (
+            self.drag is not None and self.drag["mode"] == "words"
+        )
 
     def start_text_selection(self, event):
         if not self.selects_text() or self.pdf_document is None:
@@ -683,6 +844,7 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         if position is None:
             return
 
+        self.clear_text_selection_state()
         self.selection_start = position
         self.selection_end = position
         self.selection_page_index = position[0]
@@ -714,6 +876,14 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
             self.selection_end = position
             self.update_selected_words(position)
             self.draw_text_selection_overlay()
+
+        self.selection_picture = None
+        if self.tool == "select":
+            # The words stay selected, ready to be copied or marked.
+            self.selection_start = None
+            if not self.selected_word_indices:
+                self.clear_text_selection_state()
+            return
 
         if not self.selected_word_indices:
             if not self.get_current_page_words(self.selection_page_index):
@@ -817,33 +987,31 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         self.selected_word_indices = selected_indices
 
     def draw_text_selection_overlay(self):
-        self.preview_canvas.delete("selection")
-
-        if not self.selected_word_indices or self.selection_page_index is None:
+        """Tint the selected words in the page picture, so the text stays readable."""
+        page_index = self.selection_page_index
+        if page_index is None or not self.page_layouts:
             return
-
-        layout = self.layout_for_page(self.selection_page_index)
-        if layout is None:
+        drawn = (page_index, tuple(self.selected_word_indices))
+        if drawn == self.drawn_selection:
             return
+        if self.selection_picture is None:
+            # Kept while dragging, so each step only repeats the tinting.
+            self.selection_picture = self.page_picture(page_index)
+        picture = self.selection_picture.copy()
+        self.tint_selection(picture, page_index)
+        self.put_page_picture(page_index, picture)
+        self.drawn_selection = drawn
 
-        words = self.get_current_page_words(self.selection_page_index)
-
-        for word_index in self.selected_word_indices:
-            word_rect = self.padded_word_rect(
-                self.image_rect_for_word(words[word_index], self.selection_page_index),
-                x_padding=1.5,
-                y_padding=1.0,
-            )
-            self.preview_canvas.create_rectangle(
-                layout["x"] + word_rect.x0,
-                layout["y"] + word_rect.y0,
-                layout["x"] + word_rect.x1,
-                layout["y"] + word_rect.y1,
-                fill="#F5B800",
-                outline="",
-                stipple="gray25",
-                tags=("selection",),
-            )
+    def tint_selection(self, picture, page_index):
+        if page_index != self.selection_page_index or not self.selected_word_indices:
+            return
+        words = self.get_current_page_words(page_index)
+        chosen = [words[index] for index in self.selected_word_indices if index < len(words)]
+        matrix = self.word_matrix(page_index)
+        tint(
+            picture, [(rect * matrix).normalize() for rect in text_line_rects(chosen)],
+            1, SELECTION_COLOR,
+        )
 
     def find_word_index_at_position(self, position):
         page_index = position[0]
@@ -935,29 +1103,39 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         if page_index is None:
             page_index = self.current_page_index
 
-        page = self.pdf_document.load_page(page_index)
-        words = page.get_text("words")
-        return sorted(words, key=lambda word: (word[5], word[6], word[7]))
+        if page_index not in self.word_cache:
+            words = self.pdf_document.load_page(page_index).get_text("words")
+            self.word_cache[page_index] = sorted(
+                words, key=lambda word: (word[5], word[6], word[7])
+            )
+        return self.word_cache[page_index]
+
+    def forget_words(self, page_index=None):
+        """Drop what is remembered about a page that changed, or about all of them."""
+        if page_index is None:
+            self.word_cache = {}
+            self.word_matrices = {}
+        else:
+            self.word_cache.pop(page_index, None)
+            self.word_matrices.pop(page_index, None)
+
+    def word_matrix(self, page_index):
+        """Return the matrix from word positions to pixels of the page picture."""
+        if page_index not in self.word_matrices:
+            layout = self.page_layouts[page_index]
+            page = self.pdf_document.load_page(page_index)
+            # Word positions ignore the page rotation, but the preview shows it.
+            self.word_matrices[page_index] = page.rotation_matrix * fitz.Matrix(
+                layout["width"] / page.rect.width, layout["height"] / page.rect.height
+            )
+        return self.word_matrices[page_index]
 
     def image_rect_for_word(self, word, page_index=None):
         if page_index is None:
             page_index = self.current_page_index
-
-        layout = self.layout_for_page(page_index)
-        if layout is None:
+        if page_index >= len(self.page_layouts):
             return fitz.Rect()
-
-        page = self.pdf_document.load_page(page_index)
-        scale_x = layout["width"] / page.rect.width
-        scale_y = layout["height"] / page.rect.height
-        # Word positions ignore the page rotation, but the preview shows it.
-        rect = (fitz.Rect(word[:4]) * page.rotation_matrix).normalize()
-        return fitz.Rect(
-            rect.x0 * scale_x,
-            rect.y0 * scale_y,
-            rect.x1 * scale_x,
-            rect.y1 * scale_y,
-        )
+        return (fitz.Rect(word[:4]) * self.word_matrix(page_index)).normalize()
 
     def extract_text_from_selected_words(self):
         if self.selection_page_index is None:
@@ -1038,8 +1216,25 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         self.selection_anchor_word_index = None
         self.selected_word_indices = []
 
-        if clear_overlay and hasattr(self, "preview_canvas"):
-            self.preview_canvas.delete("selection")
+        self.selection_picture = None
+        if clear_overlay and self.drawn_selection is not None:
+            page_index = self.drawn_selection[0]
+            self.drawn_selection = None
+            self.preview_images.pop(page_index, None)
+            self.draw_visible_pages()
+
+    def select_words(self, page_index, indices):
+        self.clear_text_selection_state()
+        self.selection_page_index = page_index
+        self.selected_word_indices = indices
+        self.draw_text_selection_overlay()
+        self.selection_picture = None
+
+    def copy_selected_words(self):
+        """Put the text selected on the page on the clipboard."""
+        if self.selected_word_indices:
+            self.clipboard_clear()
+            self.clipboard_append(self.extract_text_from_selected_words())
 
     def copy_extracted_text(self):
         self.clipboard_clear()
@@ -1304,17 +1499,17 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         current_scroll = self.preview_canvas.yview()[0] if self.page_layouts else 0
 
         try:
+            # Selected words stay selected; only positions in pixels become invalid.
             self.selection_start = None
             self.selection_end = None
-            self.selection_page_index = None
-            self.selection_anchor_word_index = None
-            self.selected_word_indices = []
+            self.selection_picture = None
             self.render_document_pages()
             self.preview_canvas.yview_moveto(current_scroll)
+            self.draw_visible_pages()
         except Exception as exc:
             self.preview_image = None
             self.preview_base_image = None
-            self.preview_images = []
+            self.preview_images = {}
             self.page_layouts = []
             self.preview_canvas.delete("all")
             self.preview_canvas.create_text(
@@ -1326,6 +1521,7 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
                 justify="center",
             )
 
+        self.draw_current_match()
         self.draw_selected_item()
         self.update_current_page_from_scroll()
         self.update_zoom_controls()
@@ -1333,20 +1529,88 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
     def refresh_page(self, page_index):
         """Redraw one page after an edit, without rendering the whole document."""
         layout = self.layout_for_page(page_index)
-        page_image = self.render_page_image(
-            self.pdf_document.load_page(page_index), self.preview_scale
-        )
-        if layout is None or page_image.size != (layout["width"], layout["height"]):
+        size = page_pixel_size(self.pdf_document.load_page(page_index), self.preview_scale)
+        if layout is None or size != (layout["width"], layout["height"]):
             self.render_current_page()
             return
-        photo_image = ImageTk.PhotoImage(page_image)
-        self.preview_canvas.itemconfigure(layout["image_item"], image=photo_image)
+        self.preview_images.pop(page_index, None)
+        self.draw_visible_pages()
+
+    # Only the pages near the view are rendered; scrolling fills in the others.
+
+    def view_range(self):
+        top = self.preview_canvas.canvasy(0)
+        return top, top + self.preview_canvas.winfo_height()
+
+    def draw_page(self, page_index):
+        layout = self.page_layouts[page_index]
+        try:
+            picture = self.page_picture(page_index)
+            self.tint_selection(picture, page_index)
+        except Exception as exc:
+            # One damaged page must not hide the rest of the document.
+            self.preview_images[page_index] = None
+            self.preview_canvas.create_text(
+                layout["x"] + layout["width"] / 2, layout["y"] + layout["height"] / 2,
+                text=f"Could not show this page.\n{exc}", fill="#d92d20", justify="center",
+                width=max(layout["width"] - 20, 40),
+            )
+            return
+        self.put_page_picture(page_index, picture)
+
+    def page_picture(self, page_index):
+        """Render a page with its form fields and search matches made visible."""
+        page = self.pdf_document.load_page(page_index)
+        picture = self.render_page_image(page, self.preview_scale)
+        fields = [field["rect"] for field in self.form_fields(page_index)]
+        tint(picture, fields, self.preview_scale, FIELD_COLOR)
+        self.tint_matches(picture, page_index)
+        return picture
+
+    def put_page_picture(self, page_index, picture):
+        photo_image = ImageTk.PhotoImage(picture)
+        self.preview_canvas.itemconfigure(
+            self.page_layouts[page_index]["image_item"], image=photo_image
+        )
         self.preview_images[page_index] = photo_image
+
+    def draw_visible_pages(self):
+        """Render what is on screen now and leave the pages around it for later."""
+        for page_index in pages_near_view(self.page_layouts, *self.view_range(), 0):
+            if page_index not in self.preview_images:
+                self.draw_page(page_index)
+        self.queue_page_drawing()
+
+    def queue_page_drawing(self):
+        if self.preview_job is None and self.page_layouts:
+            self.preview_job = self.after(5, self.draw_next_page)
+
+    def draw_next_page(self):
+        """Render one missing page at a time, so scrolling stays responsive."""
+        self.preview_job = None
+        if self.pdf_document is None or len(self.page_layouts) != self.pdf_document.page_count:
+            return
+        top, bottom = self.view_range()
+        height = bottom - top
+        for page_index in pages_near_view(self.page_layouts, top, bottom, height):
+            if page_index not in self.preview_images:
+                self.draw_page(page_index)
+                self.queue_page_drawing()
+                return
+        # Everything near is ready: free the pictures of pages that are far away.
+        keep = set(pages_near_view(self.page_layouts, top, bottom, 3 * height))
+        for page_index in [index for index in self.preview_images if index not in keep]:
+            if self.preview_images[page_index] is not None:
+                self.preview_canvas.itemconfigure(
+                    self.page_layouts[page_index]["image_item"], image=""
+                )
+                del self.preview_images[page_index]
 
     def render_document_pages(self):
         self.preview_canvas.delete("all")
-        self.preview_images = []
+        self.preview_images = {}
         self.page_layouts = []
+        self.word_matrices = {}
 
         if self.pdf_document is None:
             return
@@ -1360,8 +1624,9 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         # 100% shows a whole page with a margin around it.
         margin = 24
         canvas_height = self.preview_canvas.winfo_height()
-        max_page_width = max(page.rect.width for page in self.pdf_document)
-        max_page_height = max(page.rect.height for page in self.pdf_document)
+        page_rects = [page.rect for page in self.pdf_document]
+        max_page_width = max(rect.width for rect in page_rects)
+        max_page_height = max(rect.height for rect in page_rects)
         self.preview_scale = min(
             max(canvas_width - 2 * margin, 240) / max_page_width,
             max(canvas_height - 2 * margin, 320) / max_page_height,
@@ -1374,32 +1639,24 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
 
         for page_index in range(self.pdf_document.page_count):
             page = self.pdf_document.load_page(page_index)
-            page_image = self.render_page_image(page, self.preview_scale)
-            photo_image = ImageTk.PhotoImage(page_image)
-            self.preview_images.append(photo_image)
-
-            x = max((canvas_width - page_image.width) // 2, 0)
-            image_item = self.preview_canvas.create_image(x, y, image=photo_image, anchor="nw")
+            width, height = page_pixel_size(page, self.preview_scale)
+            x = max((canvas_width - width) // 2, 0)
             self.preview_canvas.create_rectangle(
-                x,
-                y,
-                x + page_image.width - 1,
-                y + page_image.height - 1,
-                outline="#c2cad6",
-                width=1,
+                x, y, x + width - 1, y + height - 1, fill="white", outline="#c2cad6", width=1
             )
+            image_item = self.preview_canvas.create_image(x, y, anchor="nw")
             self.page_layouts.append(
                 {
                     "page_index": page_index,
                     "image_item": image_item,
                     "x": x,
                     "y": y,
-                    "width": page_image.width,
-                    "height": page_image.height,
+                    "width": width,
+                    "height": height,
                 }
             )
-            max_rendered_width = max(max_rendered_width, x + page_image.width)
-            y += page_image.height + page_gap
+            max_rendered_width = max(max_rendered_width, x + width)
+            y += height + page_gap
 
         scroll_height = max(y - page_gap + margin, self.preview_canvas.winfo_height())
         self.preview_canvas.configure(scrollregion=(0, 0, max_rendered_width, scroll_height))
@@ -1483,12 +1740,14 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
 
     def on_canvas_scroll(self, first, last):
         self.page_scrollbar.set(first, last)
+        self.queue_page_drawing()
         self.update_current_page_from_scroll()
 
     def on_page_scroll(self, *args):
         if self.pdf_document is None or not self.page_layouts:
             return
 
+        self.pinned_page = None
         self.preview_canvas.yview(*args)
         self.update_current_page_from_scroll()
 
@@ -1504,9 +1763,21 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
             return
 
         scroll_steps = -6 if event.delta > 0 else 6
+        if event.state & 0x0001:  # Shift: sideways, for pages wider than the window.
+            self.preview_canvas.xview_scroll(scroll_steps, "units")
+            return "break"
+
+        self.pinned_page = None
         self.preview_canvas.yview_scroll(scroll_steps, "units")
         self.update_current_page_from_scroll()
         return "break"
+
+    def show_page(self, page_index):
+        """Go to a page and keep it current, even if others are more central."""
+        if not self.page_layouts:
+            return
+        self.pinned_page = max(0, min(page_index, len(self.page_layouts) - 1))
+        self.go_to_page(self.pinned_page)
 
     def go_to_page(self, page_index):
         if self.pdf_document is None or not self.page_layouts:
@@ -1519,12 +1790,8 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
             return
 
         self.current_page_index = page_index
-        scrollregion = self.preview_canvas.bbox("all")
-        if scrollregion is None:
-            return
-
-        total_height = max(scrollregion[3] - scrollregion[1], 1)
-        self.preview_canvas.yview_moveto(layout["y"] / total_height)
+        total_height = float(self.preview_canvas.cget("scrollregion").split()[3])
+        self.preview_canvas.yview_moveto((layout["y"] - 12) / total_height)
         self.update_current_page_from_scroll()
 
     def update_current_page_from_scroll(self):
@@ -1537,10 +1804,22 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
             self.page_layouts,
             key=lambda layout: abs((layout["y"] + layout["height"] / 2) - viewport_middle),
         )
+        if self.pinned_page is not None and self.pinned_page < len(self.page_layouts):
+            pinned = self.page_layouts[self.pinned_page]
+            viewport_bottom = viewport_top + self.preview_canvas.winfo_height()
+            if pinned["y"] < viewport_bottom and pinned["y"] + pinned["height"] > viewport_top:
+                current_layout = pinned
         self.current_page_index = current_layout["page_index"]
-        current_page = self.current_page_index + 1
-        total_pages = self.pdf_document.page_count
-        self.page_number_label.configure(text=f"Page {current_page} of {total_pages}")
+        self.mark_current_thumbnail()
+        self.show_page_number()
+
+    def show_page_number(self):
+        if self.pdf_document is None:
+            return
+        text = f"Page {self.current_page_index + 1} of {self.pdf_document.page_count}"
+        if self.thumb_picks:
+            text += f", {len(self.thumb_picks)} selected"
+        self.page_number_label.configure(text=text)
 
     def zoom_in(self):
         self.set_zoom(self.zoom + 0.1)
@@ -1566,6 +1845,8 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
         self.zoom_reset_button.configure(state="normal")
 
     def destroy(self):
+        self.remember_window()
+        self.keyboard.hide()
         # Do not leave a GPU-backed OCR process running after the UI closes.
         self.scan_to_word_cancel_requested.set()
         with self.scan_to_word_process_lock:
@@ -1583,12 +1864,41 @@ class PDFEditorApp(WorkspaceUI, ctk.CTk, TkinterDnD.DnDWrapper):
             self.after_cancel(self.resize_job)
             self.resize_job = None
 
+        for job in (self.preview_job, self.thumb_job, self.search_job):
+            if job is not None:
+                self.after_cancel(job)
+        self.preview_job = self.thumb_job = self.search_job = None
+
         if self.pdf_document is not None:
             self.pdf_document.close()
+            self.pdf_document = None  # Closing still sends scroll events.
 
         super().destroy()
 
 
-if __name__ == "__main__":
+def main(arguments):
+    try:
+        # Groups the windows under the application's own icon on the taskbar.
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PDFStudio.Desktop")
+    except (AttributeError, OSError):
+        pass
+    if arguments[:1] == ["--self-test"]:
+        import self_test
+
+        app = PDFEditorApp(Settings(tempfile.mkdtemp() + "/settings.json"))
+        app.update()
+        status = self_test.run(app, *arguments[1:3])
+        app.destroy()
+        return status
+
     app = PDFEditorApp()
+    # Files opened from Explorer arrive as arguments.
+    paths = [Path(argument) for argument in arguments]
+    if paths:
+        app.after(200, lambda: app.open_paths(paths))
     app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

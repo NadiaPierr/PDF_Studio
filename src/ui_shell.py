@@ -10,8 +10,13 @@ from tkinter import messagebox
 import customtkinter as ctk
 from tkinterdnd2 import DND_FILES
 
+from ocr_runtime import ocr_command, open_ocr_setup
+from ui_forms import FormFilling
 from ui_icons import icon
-from ui_toolbar import EditToolbar
+from ui_keyboard import Keyboard
+from ui_search import TextSearch
+from ui_thumbnails import PageThumbnails
+from ui_toolbar import EditToolbar, Tooltip
 
 
 # Every colour is a (light, dark) pair, as CustomTkinter expects.
@@ -26,6 +31,7 @@ ACCENT = ("#0A6170", "#6CC7D5")
 ACCENT_HOVER = ("#084F5C", "#86D3DF")
 ON_ACCENT = ("#FFFFFF", "#0B2126")
 TINT = ("#DCEDF0", "#1F3D44")
+ERROR = ("#B42318", "#FF9B8F")
 
 PANEL_WIDTH = 348
 # Beyond this many pages, typing a range is quicker than hunting for a button.
@@ -90,9 +96,20 @@ def primary_button(parent, text, command, **options):
 def secondary_button(parent, text, command, **options):
     settings = dict(
         height=46, corner_radius=6, font=font(15, True), fg_color="transparent",
-        hover_color=HOVER, text_color=INK, border_width=1, border_color=MUTED,
+        hover_color=HOVER, text_color=INK, text_color_disabled=MUTED, border_width=1,
+        border_color=MUTED,
     )
     return ctk.CTkButton(parent, text=text, command=command, **(settings | options))
+
+
+def set_emphasis(button, primary):
+    """Make an enabled button look like the main action or like an alternative."""
+    button.configure(
+        fg_color=ACCENT if primary else "transparent",
+        hover_color=ACCENT_HOVER if primary else HOVER,
+        text_color=ON_ACCENT if primary else INK,
+        border_color=ACCENT if primary else MUTED,
+    )
 
 
 def plain_button(parent, text, command, **options):
@@ -132,9 +149,10 @@ class ToolRow(ctk.CTkFrame):
             widget.bind("<Enter>", lambda _event: self.configure(fg_color=self.hover))
             widget.bind("<Leave>", lambda _event: self.configure(fg_color=self.normal))
             widget.bind("<ButtonRelease-1>", lambda _event: self.command())
+        self.keyboard_command = command
 
 
-class WorkspaceUI(EditToolbar):
+class WorkspaceUI(EditToolbar, FormFilling, PageThumbnails, TextSearch):
     """Interface half of the application; ``PDFEditorApp`` supplies the actions."""
 
     def _build_ui(self):
@@ -142,6 +160,8 @@ class WorkspaceUI(EditToolbar):
         self.file_kind = "merge"
         self.file_list = []
         self.panel_body = None
+        self.panel_open = self.settings["side_panel"]  # What the user prefers while no task needs the panel.
+        self.panel_visible = True
         self.rows_body = None
         self.saved_path = None
         self.ocr_language = tk.StringVar(self, value="Greek")
@@ -168,18 +188,35 @@ class WorkspaceUI(EditToolbar):
         self.bind("<MouseWheel>", self.on_mouse_wheel)
         self.bind("<Control-plus>", lambda _event: self.zoom_in())
         self.bind("<Control-minus>", lambda _event: self.zoom_out())
+        self.bind("<F3>", lambda _event: self.step_match(1))
+        self.bind("<Shift-F3>", lambda _event: self.step_match(-1))
+        self.bind("<F9>", lambda _event: self.toggle_thumbnails())
+        self.bind("<F4>", lambda _event: self.toggle_panel())
+        self.keyboard = Keyboard(self, INK)
         self.show_screen("start")
+
+    def keyboard_areas(self):
+        """Return the parts of the window that F6 moves between, in order."""
+        return (
+            self.header, self.toolbar, self.start_view, self.thumbs, self.preview_frame,
+            self.files_view, self.panel,
+        )
 
     # Header
 
     def _build_header(self):
-        header = ctk.CTkFrame(self, corner_radius=0, fg_color=BAR)
+        header = self.header = ctk.CTkFrame(self, corner_radius=0, fg_color=BAR)
         header.grid(row=0, column=0, sticky="ew")
         header.grid_columnconfigure(2, weight=1)
-        plain_button(
-            header, "PDF Studio", self.go_start, image=icon("pdf", 24, *ACCENT),
+        lead = ctk.CTkFrame(header, fg_color="transparent")
+        lead.grid(row=0, column=0, padx=(12, 12), pady=8)
+        self.home_button = plain_button(
+            lead, "PDF Studio", self.go_start, image=icon("pdf", 24, *ACCENT),
             compound="left", font=font(16, True),
-        ).grid(row=0, column=0, padx=(12, 12), pady=8)
+        )
+        self.home_button.pack(side="left")
+        # Packed in front of the name while a document is open.
+        self.thumbs_button = plain_button(lead, "", self.toggle_thumbnails)
 
         self.file_label = ctk.CTkLabel(header, text="", font=font(15, True), text_color=INK)
         self.file_label.grid(row=0, column=1, padx=(8, 12))
@@ -204,14 +241,42 @@ class WorkspaceUI(EditToolbar):
         self.zoom_in_button.grid(row=0, column=2)
         self.zoom_reset_button = plain_button(self.zoom_controls, "Fit", self.reset_zoom)
         self.zoom_reset_button.grid(row=0, column=3, padx=(4, 0))
+        search_button = plain_button(
+            self.zoom_controls, "", self.open_search, image=icon("search", 20, *INK)
+        )
+        search_button.grid(row=0, column=4, padx=(4, 0))
+        print_button = plain_button(
+            self.zoom_controls, "", self.print_document, image=icon("print", 20, *INK)
+        )
+        print_button.grid(row=0, column=5, padx=(4, 0))
 
-        plain_button(
+        theme_button = plain_button(
             header, "", self.toggle_theme, image=icon("appearance", 20, *INK)
-        ).grid(row=0, column=4, padx=(4, 12))
+        )
+        theme_button.grid(row=0, column=4, padx=(4, 0))
+        self.panel_button = plain_button(
+            header, "", self.toggle_panel, image=icon("panel", 20, *INK)
+        )
+        self.panel_button.grid(row=0, column=5)
+        ctk.CTkFrame(header, width=12, height=1, fg_color="transparent").grid(row=0, column=6)
+        for button, hint in (
+            (self.zoom_out_button, "Zoom out (Ctrl+-)"),
+            (self.zoom_in_button, "Zoom in (Ctrl++)"),
+            (self.zoom_reset_button, "Fit the whole page"),
+            (search_button, "Search (Ctrl+F)"),
+            (print_button, "Print (Ctrl+P)"),
+            (theme_button, "Switch light or dark theme"),
+            (self.panel_button, "Show or hide the side panel (F4)"),
+            (self.thumbs_button, "Show or hide the page thumbnails (F9)"),
+        ):
+            Tooltip(button, hint)
 
     def toggle_theme(self):
-        ctk.set_appearance_mode("Light" if ctk.get_appearance_mode() == "Dark" else "Dark")
+        theme = "Light" if ctk.get_appearance_mode() == "Dark" else "Dark"
+        ctk.set_appearance_mode(theme)
+        self.settings.update(theme=theme)
         self.preview_canvas.configure(bg=self.themed(DESK))
+        self.refresh_thumbnails(stale=True)
         self.draw_drop_zone()
 
     @staticmethod
@@ -256,6 +321,56 @@ class WorkspaceUI(EditToolbar):
                 width=width, fg_color=BAR, border_color=LINE,
             ).pack(side="right", padx=(10, 0))
 
+        self.recent_view = ctk.CTkFrame(column, fg_color="transparent")
+
+    def show_recent_files(self):
+        for widget in self.recent_view.winfo_children():
+            widget.destroy()
+        recent = self.settings["recent"]
+        self.drop_zone.configure(height=236 if recent else 350)
+        if not recent:
+            self.recent_view.pack_forget()
+            return
+        self.recent_view.pack(fill="x", pady=(20, 0))
+        heading = ctk.CTkFrame(self.recent_view, fg_color="transparent")
+        heading.pack(fill="x", pady=(0, 4))
+        ctk.CTkLabel(heading, text="Recent files", font=font(15), text_color=MUTED).pack(side="left")
+        plain_button(
+            heading, "Clear list", self.clear_recent_files, width=0, height=30, font=font(14),
+            text_color=ACCENT,
+        ).pack(side="right")
+        for path in recent:
+            self.add_recent_row(Path(path))
+
+    def add_recent_row(self, path):
+        row = ctk.CTkFrame(self.recent_view, corner_radius=6, fg_color=BAR, cursor="hand2")
+        row.pack(fill="x", pady=(0, 4))
+        ctk.CTkLabel(
+            row, text=shorten(path.name, 46), font=font(14, True), text_color=INK, height=32
+        ).pack(side="left", padx=(14, 12), pady=1)
+        ctk.CTkLabel(
+            row, text=shorten(str(path.parent), 44), font=font(13), text_color=MUTED, height=32
+        ).pack(side="right", padx=(0, 14), pady=1)
+        for widget in (row, *row.winfo_children()):
+            widget.bind("<Enter>", lambda _event: row.configure(fg_color=HOVER))
+            widget.bind("<Leave>", lambda _event: row.configure(fg_color=BAR))
+            widget.bind("<ButtonRelease-1>", lambda _event: self.open_recent_file(path))
+        row.keyboard_command = lambda: self.open_recent_file(path)
+
+    def open_recent_file(self, path):
+        if path.is_file():
+            self.open_paths([path])
+            return
+        messagebox.showinfo(
+            "File not found", f"{path.name} was moved, renamed or deleted. It is now off the list."
+        )
+        self.settings.remove_recent(path)
+        self.show_recent_files()
+
+    def clear_recent_files(self):
+        self.settings.update(recent=[])
+        self.show_recent_files()
+
     def draw_drop_zone(self):
         zone = self.drop_zone
         width, height = zone.winfo_width(), zone.winfo_height()
@@ -270,8 +385,9 @@ class WorkspaceUI(EditToolbar):
 
     def _build_work_view(self):
         self.work_view = ctk.CTkFrame(self, corner_radius=0, fg_color=DESK)
-        self.work_view.grid_columnconfigure(0, weight=1)
+        self.work_view.grid_columnconfigure(1, weight=1)
         self.work_view.grid_rowconfigure(0, weight=1)
+        self.build_thumbnails(self.work_view, sys.modules[__name__])
 
         self.preview_frame = ctk.CTkFrame(self.work_view, corner_radius=0, fg_color=DESK)
         self.preview_frame.grid_columnconfigure(0, weight=1)
@@ -281,6 +397,7 @@ class WorkspaceUI(EditToolbar):
             self.preview_frame, bg=self.themed(DESK), bd=0, highlightthickness=0
         )
         self.preview_canvas.grid(row=0, column=0, sticky="nsew")
+        self.preview_canvas.keyboard_stop = True
         self.page_scrollbar = ctk.CTkScrollbar(
             self.preview_frame, orientation="vertical", command=self.on_page_scroll, width=16,
             button_color=LINE, button_hover_color=MUTED,
@@ -288,10 +405,13 @@ class WorkspaceUI(EditToolbar):
         self.page_scrollbar.grid(row=0, column=1, sticky="ns")
         self.preview_canvas.configure(yscrollcommand=self.on_canvas_scroll)
 
+        self.build_forms()
+        self.build_search(self.preview_frame, sys.modules[__name__])
+
         self.files_view = ctk.CTkFrame(self.work_view, corner_radius=0, fg_color=DESK)
 
         side = ctk.CTkFrame(self.work_view, corner_radius=0, fg_color=BAR, width=PANEL_WIDTH)
-        side.grid(row=0, column=1, sticky="ns")
+        side.grid(row=0, column=2, sticky="ns")
         side.pack_propagate(False)
         ctk.CTkFrame(side, width=1, corner_radius=0, fg_color=LINE).pack(side="left", fill="y")
         self.panel = side
@@ -299,15 +419,24 @@ class WorkspaceUI(EditToolbar):
     # Navigation
 
     def show_screen(self, name):
-        """Show "start", "tools", "convert", "copy", "pages", "files", "progress" or "saved"."""
+        """Show "start", "tools", "convert", "searchable", "copy", "pages", "files",
+        "progress" or "saved"."""
         self.finish_text()
         if self.extract_mode and name != "copy":
             self.exit_extract_mode()
+        if name != self.screen:
+            # A task opens the panel; the tool list respects the user's choice.
+            self.set_panel_visible(self.panel_open or name != "tools")
         self.screen = name
+        if name == "start":
+            self.panel_button.grid_remove()
+        else:
+            self.panel_button.grid()
         has_document = self.pdf_document is not None
 
         if name == "start":
             self.work_view.grid_forget()
+            self.show_recent_files()
             self.start_view.grid(row=3, column=0, sticky="nsew")
         else:
             self.start_view.grid_forget()
@@ -318,7 +447,7 @@ class WorkspaceUI(EditToolbar):
                 else (self.preview_frame, self.files_view)
             )
             hidden.grid_forget()
-            shown.grid(row=0, column=0, sticky="nsew")
+            shown.grid(row=0, column=1, sticky="nsew")
             self.start_panel()
             getattr(self, f"build_{name}_panel")()
 
@@ -333,6 +462,26 @@ class WorkspaceUI(EditToolbar):
             self.selected_item = None
             self.preview_canvas.delete("edit")
             self.toolbar.grid_remove()
+        self.refresh_thumbnails()
+        if not self.can_search():
+            self.close_search()
+
+    def set_panel_visible(self, visible):
+        self.panel_visible = visible
+        if visible:
+            self.panel.grid()
+        else:
+            self.panel.grid_remove()
+        self.panel_button.configure(
+            image=icon("panel", 20, *(ACCENT if visible else INK)),
+            fg_color=TINT if visible else "transparent",
+        )
+
+    def toggle_panel(self):
+        if self.screen != "start":
+            self.panel_open = not self.panel_visible
+            self.settings.update(side_panel=self.panel_open)
+            self.set_panel_visible(self.panel_open)
 
     def go_start(self):
         if self.block_while_converting() or not self.resolve_unsaved_changes():
@@ -388,6 +537,7 @@ class WorkspaceUI(EditToolbar):
         for name, hint, icon_name, command in (
             ("Convert to Word", "Editable, scans included", "word", self.open_convert),
             ("Copy text", "Select it on the page", "copy", self.open_copy),
+            ("Make searchable", "Read the text of scans", "scan", self.open_searchable),
             ("Extract pages", "Save some as a new PDF", "organize", self.open_pages),
             ("Merge", "Join with other PDFs", "merge", self.open_merge),
         ):
@@ -396,7 +546,9 @@ class WorkspaceUI(EditToolbar):
             ).pack(fill="x", pady=(0, 8))
 
     def open_convert(self):
-        self.ocr_enabled.set(self.document_has_scans())
+        self.ocr_available = ocr_command() is not None
+        self.has_scans = self.document_has_scans()
+        self.ocr_enabled.set(self.ocr_available and self.has_scans)
         self.show_screen("convert")
 
     def build_convert_panel(self):
@@ -407,21 +559,20 @@ class WorkspaceUI(EditToolbar):
             checkmark_color=ON_ACCENT, border_color=MUTED, border_width=2, corner_radius=4,
             checkbox_width=22, checkbox_height=22,
         )
-        ctk.CTkCheckBox(
-            body, text="Read text from scanned pages", variable=self.ocr_enabled,
-            command=self.update_ocr_options, **check,
-        ).pack(anchor="w", pady=(0, 16))
+        if self.ocr_available:
+            ctk.CTkCheckBox(
+                body, text="Read text from scanned pages", variable=self.ocr_enabled,
+                command=self.update_ocr_options, **check,
+            ).pack(anchor="w", pady=(0, 16))
+        else:
+            self.panel_text(
+                "This PDF has scanned pages. Without OCR they become pictures in the Word file."
+                if self.has_scans else "Reading scanned pages (OCR) is an optional extra."
+            )
+            secondary_button(body, "Set up OCR", open_ocr_setup).pack(fill="x", pady=(0, 10))
 
         self.ocr_options = ctk.CTkFrame(body, fg_color="transparent")
-        ctk.CTkLabel(
-            self.ocr_options, text="Language", font=font(15, True), text_color=INK, anchor="w"
-        ).pack(fill="x", pady=(0, 6))
-        for language in LANGUAGES:
-            ctk.CTkRadioButton(
-                self.ocr_options, text=language, value=language, variable=self.ocr_language,
-                font=font(15), text_color=INK, fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                border_color=MUTED, height=36,
-            ).pack(anchor="w")
+        self.language_choice(self.ocr_options)
         ctk.CTkCheckBox(
             self.ocr_options, text="Photographed or curved (slower)",
             variable=self.ocr_curved, **check,
@@ -433,6 +584,20 @@ class WorkspaceUI(EditToolbar):
         self.convert_button = primary_button(body, "Convert to Word", self.convert_document)
         self.convert_button.pack(fill="x")
         self.update_ocr_options()
+
+    def language_choice(self, parent):
+        ctk.CTkLabel(
+            parent, text="Language", font=font(15, True), text_color=INK, anchor="w"
+        ).pack(fill="x", pady=(0, 6))
+        for language in LANGUAGES:
+            ctk.CTkRadioButton(
+                parent, text=language, value=language, variable=self.ocr_language,
+                font=font(15), text_color=INK, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                border_color=MUTED, height=36,
+            ).pack(anchor="w")
+
+    def chosen_language(self):
+        return LANGUAGES[self.ocr_language.get()]
 
     def update_ocr_options(self):
         if self.ocr_enabled.get():
@@ -505,16 +670,23 @@ class WorkspaceUI(EditToolbar):
             fg_color=SOFT, text_color=INK, scrollbar_button_color=LINE,
         )
         self.copied_text.pack(fill="x", pady=(0, 16))
+        self.copied_text.bind("<Tab>", lambda event: self.keyboard.on_tab(event, 1))
         self.copy_button = primary_button(self.panel_body, "Copy", self.copy_extracted_text)
         self.copy_button.pack(fill="x", pady=(0, 10))
-        secondary_button(self.panel_body, "Save as TXT", self.save_extracted_text).pack(fill="x")
-        set_enabled(self.copy_button, False)
+        self.save_text_button = secondary_button(
+            self.panel_body, "Save as TXT", self.save_extracted_text
+        )
+        self.save_text_button.pack(fill="x")
+        self.set_extracted_text("")
 
     def set_extracted_text(self, text):
         self.copied_text.delete("1.0", "end")
         self.copied_text.insert("1.0", text)
         self.copy_button.configure(text="Copy")
         set_enabled(self.copy_button, bool(text))
+        self.save_text_button.configure(
+            state="normal" if text else "disabled", border_color=MUTED if text else LINE
+        )
 
     def open_pages(self):
         self.show_screen("pages")
@@ -550,6 +722,7 @@ class WorkspaceUI(EditToolbar):
                 )
             )
             holder.pack(fill="both", expand=True)
+            holder.keyboard_group = True  # Tab stops here once; the arrow keys move inside.
             holder.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="page")
             for number in range(1, total + 1):
                 button = ctk.CTkButton(
@@ -559,7 +732,8 @@ class WorkspaceUI(EditToolbar):
                 )
                 button.grid(row=(number - 1) // 4, column=(number - 1) % 4, padx=4, pady=4, sticky="ew")
                 self.page_buttons[number] = button
-        self.page_range.set("")
+        # Pages selected in the thumbnails are the likely choice.
+        self.page_range.set(format_page_ranges({page + 1 for page in self.thumb_picks}))
 
     def picked_pages(self):
         try:
@@ -608,10 +782,12 @@ class WorkspaceUI(EditToolbar):
             self.panel_body, settings["action"], self.save_file_list
         )
         self.save_files_button.pack(fill="x", pady=(0, 10))
+        self.add_files_button = None
         if self.file_kind != "word":
-            secondary_button(
+            self.add_files_button = secondary_button(
                 self.panel_body, "Add files", lambda: self.choose_files_for(self.file_kind, add=True)
-            ).pack(fill="x")
+            )
+            self.add_files_button.pack(fill="x")
         self.build_file_rows()
 
     def build_file_rows(self):
@@ -645,10 +821,11 @@ class WorkspaceUI(EditToolbar):
                 plain_button(
                     row, "\u00d7", lambda index=index: self.remove_file(index), font=font(20)
                 ).grid(row=0, column=3, padx=(0, 10))
-        set_enabled(
-            self.save_files_button,
-            len(self.file_list) >= FILE_SCREENS[self.file_kind]["minimum"],
-        )
+        enough = len(self.file_list) >= FILE_SCREENS[self.file_kind]["minimum"]
+        set_enabled(self.save_files_button, enough)
+        if self.add_files_button is not None:
+            # Until there are enough files, adding them is the next step.
+            set_emphasis(self.add_files_button, primary=not enough)
 
     def move_file_up(self, index):
         files = self.file_list

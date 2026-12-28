@@ -1,0 +1,9 @@
+--extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu130/
+
+PyMuPDF
+python-docx
+Pillow
+paddleocr==3.7.0
+paddlex[ocr]==3.7.2
+paddlepaddle-gpu==3.3.0
+numpy>=1.24,<2.4
